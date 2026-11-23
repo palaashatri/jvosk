@@ -72,18 +72,7 @@ Tests: `src/test/java/...`; golden exports in `src/test/resources/golden/`.
 
 1. **BLOCKED:** Code-sign macOS/Windows installers so Gatekeeper and SmartScreen do not warn. Requires an Apple Developer ID certificate, a Windows EV/OV certificate and CI secrets; unsigned installers remain published.
 2. **DONE (2026-10-26):** Add a model/catalogue migration path for installs whose names are no longer in the catalogue. Renames are adopted only when the saved checksum matches exactly one catalogue archive; unverified installs are left in place.
-3. **NOT_RUN:** Profile streaming recognition on a Raspberry Pi Zero 2 W (see SLOPOS/PARAMA notes below). No physical hardware is available; QEMU/container results would not satisfy the device-acceptance rules.
 
 ## Git workflow
 
 Never push to `main`; branch, run `mvn -B package`, and open a PR describing what you tested (including a manual transcription of a short WAV if you touched `stt/`).
-
-## Future SLOPOS/PARAMA integration and Pi Zero 2 W efficiency goals
-
-**Status: PLANNED / NOT IMPLEMENTED / NOT A CURRENT RELEASE GATE.** This repository is an independently authored candidate for the **optional SLOPOS Dictation provider, complementary to JWhisper**. Preserve its current Java 17 Swing/FlatLaf, Vosk models, JAVE/media converter architecture, license, existing host support, current milestones and evidence requirements; do not rewrite the UI or core engine merely to target SLOPOS. Its GitHub non-fork status is not a substitute for an actual source/asset/license audit. SLOPOS first-party branding means curated, independently verified original software, not automatic default preinstallation.
-
-- **Linux/SLOPOS first:** Provide optional SLOPOS dictation provider with model selection, real audio-device consent, file/transcript import-export, named keyboard controls, notifications/clipboard and offline operation. JWhisper and JVosk share common action/service semantics, not two competing always-on dictation daemons.
-- **Raspberry Pi Zero 2 W efficiency (4× Cortex-A53, 512 MB shared RAM):** Prefer compact Vosk models verified on-device; stream microphone/audio and emit partial transcription without retaining entire decoded PCM in memory. Bound waveform previews, temp files and thread count. Preflight model download/decompression plus Java heap/native Vosk usage within 512 MB headroom and fail early if impossible. No idle microphone or model loading.
-- **Native PARAMA/SURYA future target:** Future native PARAMA route requires JVM, Swing/AWT or headless adapter, native Vosk/JAVE/codec bindings, model storage, audio/input and SURYA accessibility; do not advertise native PARAMA until dependencies genuinely run.
-- **Real device/VM acceptance (NOT_RUN):** Profile streaming 15–60 s speech fixtures and a minimal model on an actual Pi Zero 2 W at 720p: PSS/JVM heap/native memory, real-time factor (can be slow), input responsiveness, accuracy on fixed fixture, low-disk cancellation and no silent audio transfer.
-- **Proof and governance:** Record target OS/ABI, library/runtime/model/codec versions, application SHA, actual Pi memory `MemAvailable`, process tree PSS/peak RSS, idle CPU, cold/warm first-usable latency, visible UI response p95, cancellation and correctness, missing features and failure cases. Aarch64 cross-compilation or QEMU is not physical hardware proof; PARAMA requires a separate native port proof, never implied by SLOPOS/Linux acceptance. Keep optional heavy runtimes and model downloads off the 512 MB core SLOPOS image; permit offloading only after informed user consent. Do not weaken correctness, privacy or project release gates to hit a memory target.
