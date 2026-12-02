@@ -3,6 +3,7 @@ package atri.palaash.jvosk.ui;
 import atri.palaash.jvosk.models.ModelManager;
 import atri.palaash.jvosk.models.VoskModel;
 import atri.palaash.jvosk.stt.VoskTranscriber;
+import atri.palaash.jvosk.util.AppIcons;
 import atri.palaash.jvosk.util.AppPreferences;
 import atri.palaash.jvosk.util.AudioInfo;
 import atri.palaash.jvosk.util.MediaFormats;
@@ -72,6 +73,7 @@ public class MainFrame extends JFrame {
         });
         
         setSize(900, 700);
+        AppIcons.apply(this);
         setLocationRelativeTo(null);
 
         // Create menu bar

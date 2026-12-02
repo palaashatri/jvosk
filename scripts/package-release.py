@@ -43,6 +43,8 @@ def main() -> int:
     parser.add_argument("--dest", required=True, type=Path, help="Output directory")
     parser.add_argument("--name", default="jvosk")
     parser.add_argument("--main-class", default="atri.palaash.jvosk.App")
+    parser.add_argument("--icon", type=Path, default=None,
+                        help="Installer icon (defaults to assets/brand per platform)")
     args = parser.parse_args()
 
     jar = args.jar.resolve()
@@ -60,6 +62,13 @@ def main() -> int:
     system = platform.system().lower()
     native_type = {"darwin": "dmg", "linux": "deb", "windows": "msi"}.get(system, "app-image")
 
+    if args.icon is None:
+        icon_name = {"darwin": "icon.icns", "windows": "icon.ico"}.get(system, "icon-512.png")
+        args.icon = Path(__file__).resolve().parent.parent / "assets" / "brand" / icon_name
+    icon = args.icon
+    if not icon.is_file():
+        raise SystemExit(f"installer icon not found: {icon}")
+
     common = [
         jpackage_bin(),
         "--name", args.name,
@@ -71,6 +80,7 @@ def main() -> int:
         "--vendor", "Palaash Atri",
         "--description", "Offline speech-to-text with Vosk",
         "--copyright", "Copyright (c) Palaash Atri",
+        "--icon", str(icon),
     ]
 
     image_dir = dest / "app-image"
