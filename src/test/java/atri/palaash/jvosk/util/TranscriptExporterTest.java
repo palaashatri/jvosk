@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -131,6 +132,87 @@ class TranscriptExporterTest {
         assertThrows(NullPointerException.class, () -> TranscriptExporter.toSRT(null));
         assertThrows(NullPointerException.class,
                 () -> new TranscriptExporter.TranscriptSegment(null, 0, 1));
+    }
+
+    @Test
+    void wordTimingsAreIncludedInJsonExport() throws IOException {
+        List<TranscriptWord> words = List.of(
+                new TranscriptWord("one", 0, 500, 0.97),
+                new TranscriptWord("two", 600, 1_500, 0.42));
+        String json = TranscriptExporter.toJSON(
+                List.of(new TranscriptExporter.TranscriptSegment("one two", 0, 1_500, words)));
+
+        JsonNode segment = new ObjectMapper().readTree(json).get("segments").get(0);
+        assertEquals(2, segment.get("words").size());
+        assertEquals("two", segment.get("words").get(1).get("word").asText());
+        assertEquals(600, segment.get("words").get(1).get("start").asLong());
+        assertEquals(0.42, segment.get("words").get(1).get("conf").asDouble(), 1e-9);
+
+        // Segments without word data keep the old, word-free shape.
+        String plain = TranscriptExporter.toJSON(
+                List.of(new TranscriptExporter.TranscriptSegment("plain", 0, 10)));
+        assertFalse(plain.contains("words"));
+    }
+
+    @Test
+    void longSegmentsAreSplitIntoCueSizedSubtitles() {
+        List<TranscriptWord> words = new java.util.ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            words.add(new TranscriptWord("w" + i, i * 1_000L, i * 1_000L + 500, 0.9));
+        }
+        String srt = TranscriptExporter.toSRT(
+                List.of(new TranscriptExporter.TranscriptSegment("long", 0, 9_500, words)));
+
+        String[] cues = srt.split("\\n\\n");
+        assertEquals(2, cues.length);
+        assertTrue(cues[0].contains("00:00:00,000 --> 00:00:06,500"));
+        assertTrue(cues[0].contains("w0 w1 w2 w3 w4 w5 w6"));
+        assertTrue(cues[1].contains("00:00:07,000 --> 00:00:09,500"));
+        assertTrue(cues[1].contains("w7 w8 w9"));
+
+        String vtt = TranscriptExporter.toVTT(
+                List.of(new TranscriptExporter.TranscriptSegment("long", 0, 9_500, words)));
+        assertEquals(2, vtt.split("\\n\\n").length - 1); // minus the WEBVTT header block
+    }
+
+    @Test
+    void shortSegmentsWithWordsStayOneCue() {
+        List<TranscriptWord> words = List.of(
+                new TranscriptWord("short", 0, 400, 0.9),
+                new TranscriptWord("cue", 500, 900, 0.8));
+        String srt = TranscriptExporter.toSRT(
+                List.of(new TranscriptExporter.TranscriptSegment("short cue", 0, 900, words)));
+        assertEquals(1, srt.split("\\n\\n").length);
+    }
+
+    @Test
+    void shiftedSegmentsMoveTimesAndWords() {
+        TranscriptExporter.TranscriptSegment segment = new TranscriptExporter.TranscriptSegment(
+                "hi there", 0, 900, List.of(
+                        new TranscriptWord("hi", 0, 400, 0.9),
+                        new TranscriptWord("there", 500, 900, 0.8)));
+
+        TranscriptExporter.TranscriptSegment shifted = segment.shiftedBy(2_000);
+
+        assertEquals(2_000, shifted.startTimeMs);
+        assertEquals(2_900, shifted.endTimeMs);
+        assertEquals(2_500, shifted.words.get(1).getStartTimeMs());
+        assertEquals(2_900, shifted.words.get(1).getEndTimeMs());
+        assertEquals(0.8, shifted.words.get(1).getConfidence());
+        assertSame(segment, segment.shiftedBy(0));
+    }
+
+    @Test
+    void wordConfidenceAndTimingAreClamped() {
+        TranscriptWord word = new TranscriptWord("clamped", -50, -10, 4.2);
+        assertEquals(0, word.getStartTimeMs());
+        assertEquals(0, word.getEndTimeMs());
+        assertEquals(1.0, word.getConfidence());
+        assertFalse(word.isLowConfidence(0.6));
+
+        TranscriptWord nan = new TranscriptWord("nan", 0, 10, Double.NaN);
+        assertEquals(0.0, nan.getConfidence());
+        assertTrue(nan.isLowConfidence(0.6));
     }
 
     @FunctionalInterface

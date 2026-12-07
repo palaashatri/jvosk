@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -17,15 +18,44 @@ import java.util.Objects;
  */
 public class TranscriptExporter {
 
+    /** Longest subtitle cue; longer recognized segments are split at word boundaries. */
+    public static final long MAX_CUE_MS = 7_000;
+
     public static class TranscriptSegment {
         public final String text;
         public final long startTimeMs;
         public final long endTimeMs;
+        public final List<TranscriptWord> words;
 
         public TranscriptSegment(String text, long startTimeMs, long endTimeMs) {
+            this(text, startTimeMs, endTimeMs, List.of());
+        }
+
+        public TranscriptSegment(String text, long startTimeMs, long endTimeMs,
+                                 List<TranscriptWord> words) {
             this.text = Objects.requireNonNull(text, "Segment text is required");
             this.startTimeMs = Math.max(0, startTimeMs);
-            this.endTimeMs = Math.max(0, endTimeMs);
+            this.endTimeMs = Math.max(this.startTimeMs, endTimeMs);
+            this.words = words == null ? List.of() : List.copyOf(words);
+        }
+
+        public boolean hasWords() {
+            return !words.isEmpty();
+        }
+
+        /** Moves this segment and its words forward in time, e.g. for a live session. */
+        public TranscriptSegment shiftedBy(long offsetMs) {
+            if (offsetMs == 0) {
+                return this;
+            }
+            List<TranscriptWord> shiftedWords = words.stream()
+                    .map(word -> new TranscriptWord(word.getWord(),
+                            word.getStartTimeMs() + offsetMs,
+                            word.getEndTimeMs() + offsetMs,
+                            word.getConfidence()))
+                    .toList();
+            return new TranscriptSegment(text, startTimeMs + offsetMs, endTimeMs + offsetMs,
+                    shiftedWords);
         }
     }
 
@@ -56,8 +86,9 @@ public class TranscriptExporter {
     public static String toSRT(List<TranscriptSegment> segments) {
         Objects.requireNonNull(segments, "segments");
         StringBuilder out = new StringBuilder();
-        for (int i = 0; i < segments.size(); i++) {
-            TranscriptSegment seg = segments.get(i);
+        List<TranscriptSegment> cues = toCues(segments);
+        for (int i = 0; i < cues.size(); i++) {
+            TranscriptSegment seg = cues.get(i);
             out.append(i + 1).append('\n');
             out.append(formatSRTTime(seg.startTimeMs))
                     .append(" --> ")
@@ -71,7 +102,7 @@ public class TranscriptExporter {
     public static String toVTT(List<TranscriptSegment> segments) {
         Objects.requireNonNull(segments, "segments");
         StringBuilder out = new StringBuilder("WEBVTT\n\n");
-        for (TranscriptSegment seg : segments) {
+        for (TranscriptSegment seg : toCues(segments)) {
             out.append(formatVTTTime(seg.startTimeMs))
                     .append(" --> ")
                     .append(formatVTTTime(seg.endTimeMs))
@@ -79,6 +110,51 @@ public class TranscriptExporter {
             out.append(seg.text).append("\n\n");
         }
         return out.toString();
+    }
+
+    /**
+     * Splits recognized segments into subtitle-sized cues. Segments without
+     * word timings (or already shorter than {@link #MAX_CUE_MS}) are kept
+     * as-is; longer ones are grouped word by word so no cue exceeds the limit.
+     */
+    static List<TranscriptSegment> toCues(List<TranscriptSegment> segments) {
+        List<TranscriptSegment> cues = new ArrayList<>();
+        for (TranscriptSegment segment : segments) {
+            if (!segment.hasWords() || segment.endTimeMs - segment.startTimeMs <= MAX_CUE_MS) {
+                cues.add(segment);
+                continue;
+            }
+            List<TranscriptWord> group = new ArrayList<>();
+            long cueStart = -1;
+            for (TranscriptWord word : segment.words) {
+                if (!group.isEmpty() && word.getEndTimeMs() - cueStart > MAX_CUE_MS) {
+                    cues.add(cue(group));
+                    group = new ArrayList<>();
+                }
+                if (group.isEmpty()) {
+                    cueStart = word.getStartTimeMs();
+                }
+                group.add(word);
+            }
+            if (!group.isEmpty()) {
+                cues.add(cue(group));
+            }
+        }
+        return cues;
+    }
+
+    private static TranscriptSegment cue(List<TranscriptWord> words) {
+        TranscriptWord first = words.get(0);
+        TranscriptWord last = words.get(words.size() - 1);
+        StringBuilder text = new StringBuilder();
+        for (TranscriptWord word : words) {
+            if (text.length() > 0) {
+                text.append(' ');
+            }
+            text.append(word.getWord());
+        }
+        return new TranscriptSegment(text.toString(), first.getStartTimeMs(),
+                last.getEndTimeMs(), words);
     }
 
     public static String toJSON(List<TranscriptSegment> segments) {
@@ -91,8 +167,27 @@ public class TranscriptExporter {
                     .append("\", \"start\": ")
                     .append(seg.startTimeMs)
                     .append(", \"end\": ")
-                    .append(seg.endTimeMs)
-                    .append('}')
+                    .append(seg.endTimeMs);
+            if (seg.hasWords()) {
+                out.append(", \"words\": [");
+                for (int w = 0; w < seg.words.size(); w++) {
+                    TranscriptWord word = seg.words.get(w);
+                    if (w > 0) {
+                        out.append(", ");
+                    }
+                    out.append("{\"word\": \"")
+                            .append(escapeJson(word.getWord()))
+                            .append("\", \"start\": ")
+                            .append(word.getStartTimeMs())
+                            .append(", \"end\": ")
+                            .append(word.getEndTimeMs())
+                            .append(", \"conf\": ")
+                            .append(formatConfidence(word.getConfidence()))
+                            .append('}');
+                }
+                out.append(']');
+            }
+            out.append('}')
                     .append(i < segments.size() - 1 ? "," : "")
                     .append('\n');
         }
@@ -126,6 +221,21 @@ public class TranscriptExporter {
         long seconds = (safeMs % 60000) / 1000;
         long millis = safeMs % 1000;
         return String.format(Locale.ROOT, "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis);
+    }
+
+    static String formatConfidence(double confidence) {
+        if (confidence >= 1.0) {
+            return "1.0";
+        }
+        String formatted = String.format(Locale.ROOT, "%.4f", Math.max(0.0, confidence));
+        int end = formatted.length();
+        while (end > 0 && formatted.charAt(end - 1) == '0') {
+            end--;
+        }
+        if (end > 0 && formatted.charAt(end - 1) == '.') {
+            end++;
+        }
+        return formatted.substring(0, end);
     }
 
     private static String escapeJson(String text) {
