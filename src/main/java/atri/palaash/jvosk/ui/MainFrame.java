@@ -234,6 +234,7 @@ public class MainFrame extends JFrame {
             appending = false;
         }
         updateStats();
+        updateButtonStates();
     }
 
     private void clearTranscriptArea() {
@@ -1004,10 +1005,6 @@ public class MainFrame extends JFrame {
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
-        if (liveDialog != null && liveDialog.isRunning()) {
-            liveDialog.toFront();
-            return;
-        }
         if (batchDialog != null && batchDialog.isRunning()) {
             JOptionPane.showMessageDialog(this,
                     "A batch transcription is running. Stop it before going live.",
@@ -1015,8 +1012,17 @@ public class MainFrame extends JFrame {
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
+        if (liveDialog != null && liveDialog.isDisplayable()) {
+            // Reuse the open window; replacing the reference would leave an
+            // untracked dialog that can still start inserting segments.
+            liveDialog.toFront();
+            return;
+        }
         liveDialog = new LiveTranscriptionDialog(this, transcriber.getModel(),
-                this::transcriptEndMs, segment -> appendSegment(segment));
+                this::transcriptEndMs,
+                () -> (currentWorker != null && !currentWorker.isDone())
+                        || (batchDialog != null && batchDialog.isRunning()),
+                segment -> appendSegment(segment));
         liveDialog.setVisible(true);
     }
 
@@ -1049,11 +1055,13 @@ public class MainFrame extends JFrame {
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
-        if (batchDialog != null && batchDialog.isRunning()) {
+        if (batchDialog != null && batchDialog.isDisplayable()) {
             batchDialog.toFront();
             return;
         }
-        batchDialog = new BatchTranscriptionDialog(this, transcriber);
+        batchDialog = new BatchTranscriptionDialog(this, transcriber,
+                () -> (currentWorker != null && !currentWorker.isDone())
+                        || (liveDialog != null && liveDialog.isRunning()));
         batchDialog.setVisible(true);
     }
     

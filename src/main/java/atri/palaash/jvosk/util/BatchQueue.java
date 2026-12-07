@@ -157,10 +157,11 @@ public class BatchQueue {
         }
     }
 
-    /** Cancels both pending and in-flight work after a stopped batch run. */
-    public synchronized void cancelAll() {
+    /** Cancels only the given entries, leaving a later run's work untouched. */
+    public synchronized void cancel(java.util.Collection<Entry> targets) {
         for (Entry entry : entries) {
-            if (entry.status == Status.QUEUED || entry.status == Status.RUNNING) {
+            if (targets.contains(entry)
+                    && (entry.status == Status.QUEUED || entry.status == Status.RUNNING)) {
                 entry.status = Status.CANCELLED;
             }
         }
@@ -210,12 +211,25 @@ public class BatchQueue {
         String ext = extension.startsWith(".") ? extension : "." + extension;
         String candidate = base + ext;
         int counter = 1;
-        while (taken.contains(candidate)
+        while (isTaken(taken, candidate)
                 || new File(directory, candidate).exists()) {
             candidate = base + "-" + counter + ext;
             counter++;
         }
         return new File(directory, candidate);
+    }
+
+    /**
+     * Reservations are compared case-insensitively: macOS and Windows treat
+     * {@code a.txt} and {@code A.txt} as the same destination.
+     */
+    private static boolean isTaken(Set<String> taken, String candidate) {
+        for (String name : taken) {
+            if (name.equalsIgnoreCase(candidate)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean sameFile(File left, File right) {

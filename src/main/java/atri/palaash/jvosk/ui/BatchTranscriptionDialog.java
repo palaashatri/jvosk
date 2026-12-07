@@ -33,6 +33,7 @@ public class BatchTranscriptionDialog extends JDialog {
     };
 
     private final VoskTranscriber transcriber;
+    private final java.util.function.BooleanSupplier otherWorkflowActive;
     private final BatchQueue queue = new BatchQueue();
     private final DefaultListModel<BatchQueue.Entry> listModel = new DefaultListModel<>();
     private final JList<BatchQueue.Entry> fileList = new JList<>(listModel);
@@ -51,10 +52,13 @@ public class BatchTranscriptionDialog extends JDialog {
     private SwingWorker<Void, BatchQueue.Entry> worker;
     private boolean running;
     private int lastFormatIndex;
+    private int runGeneration;
 
-    public BatchTranscriptionDialog(Frame owner, VoskTranscriber transcriber) {
+    public BatchTranscriptionDialog(Frame owner, VoskTranscriber transcriber,
+                                    java.util.function.BooleanSupplier otherWorkflowActive) {
         super(owner, "Batch Transcription", false);
         this.transcriber = transcriber;
+        this.otherWorkflowActive = otherWorkflowActive;
 
         setDefaultCloseOperation(DISPOSE_ON_CLOSE);
         JPanel content = new JPanel(new BorderLayout(8, 8));
@@ -254,6 +258,13 @@ public class BatchTranscriptionDialog extends JDialog {
         if (running) {
             return;
         }
+        if (otherWorkflowActive.getAsBoolean()) {
+            JOptionPane.showMessageDialog(this,
+                    "Another transcription is already running. Stop it first.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         File output = outputDirectory();
         if (!output.isDirectory() && !output.mkdirs()) {
             JOptionPane.showMessageDialog(this,
@@ -276,6 +287,8 @@ public class BatchTranscriptionDialog extends JDialog {
         stopButton.setEnabled(true);
         progressBar.setMaximum(queue.getEntries().size());
         progressBar.setValue(0);
+        final int generation = ++runGeneration;
+        final List<BatchQueue.Entry> runEntries = List.copyOf(queue.getEntries());
 
         worker = new SwingWorker<>() {
             @Override
@@ -294,14 +307,14 @@ public class BatchTranscriptionDialog extends JDialog {
                     }
                     publish(entry);
                 }
-                if (isCancelled()) {
-                    queue.cancelAll();
-                }
                 return null;
             }
 
             @Override
             protected void process(List<BatchQueue.Entry> chunks) {
+                if (generation != runGeneration) {
+                    return;
+                }
                 fileList.repaint();
                 int finished = queue.count(BatchQueue.Status.DONE)
                         + queue.count(BatchQueue.Status.FAILED)
@@ -314,6 +327,13 @@ public class BatchTranscriptionDialog extends JDialog {
 
             @Override
             protected void done() {
+                if (isCancelled()) {
+                    // Only this run's entries: a new run may already be queued.
+                    queue.cancel(runEntries);
+                }
+                if (generation != runGeneration) {
+                    return;
+                }
                 running = false;
                 worker = null;
                 setControlsEnabled(true);
@@ -356,21 +376,41 @@ public class BatchTranscriptionDialog extends JDialog {
             Files.createDirectories(output.getParentFile().toPath());
         }
         String extension = BatchQueue.extensionOf(output.getName());
+        String content;
         switch (extension) {
             case "srt" -> {
                 requireSegments(segments);
-                TranscriptExporter.exportAsSRT(segments, output);
+                content = TranscriptExporter.toSRT(segments);
             }
             case "vtt" -> {
                 requireSegments(segments);
-                TranscriptExporter.exportAsVTT(segments, output);
+                content = TranscriptExporter.toVTT(segments);
             }
             case "json" -> {
                 requireSegments(segments);
-                TranscriptExporter.exportAsJSON(segments, output);
+                content = TranscriptExporter.toJSON(segments);
             }
-            case "md" -> TranscriptExporter.exportAsMarkdown(text.toString(), output);
-            default -> TranscriptExporter.exportAsText(text.toString(), output);
+            case "md" -> content = TranscriptExporter.toMarkdown(text.toString());
+            default -> content = TranscriptExporter.toText(text.toString());
+        }
+        writeExclusive(output, content);
+    }
+
+    /**
+     * Creates the output only if it does not exist yet, so a file that appeared
+     * after the queue reserved the name is never truncated.
+     */
+    private static void writeExclusive(File output, String content) throws IOException {
+        java.nio.file.Path target = output.toPath();
+        try {
+            Files.writeString(target, content, java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE_NEW,
+                    java.nio.file.StandardOpenOption.WRITE);
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            throw new IOException("Output file already exists: " + output.getName(), e);
+        } catch (IOException e) {
+            Files.deleteIfExists(target);
+            throw e;
         }
     }
 

@@ -155,6 +155,17 @@ class BatchQueueTest {
     }
 
     @Test
+    void outputNamesAreReservedCaseInsensitively() throws IOException {
+        BatchQueue queue = new BatchQueue();
+        File output = tempDir.resolve("case-out").toFile();
+        queue.addFiles(List.of(file("first/a.wav")), output, "txt");
+        queue.addFiles(List.of(file("second/A.wav")), output, "txt");
+
+        assertEquals("a.txt", queue.getEntries().get(0).getOutput().getName());
+        assertEquals("A-1.txt", queue.getEntries().get(1).getOutput().getName());
+    }
+
+    @Test
     void extensionOfIsLowercaseWithoutDot() {
         assertEquals("srt", BatchQueue.extensionOf("a.SRT"));
         assertEquals("", BatchQueue.extensionOf("no-extension"));

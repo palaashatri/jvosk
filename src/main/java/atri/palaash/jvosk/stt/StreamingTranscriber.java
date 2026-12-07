@@ -43,27 +43,30 @@ public class StreamingTranscriber {
             byte[] buffer = new byte[4096];
             int read;
             while ((read = pcm.read(buffer)) >= 0) {
+                if (read > 0) {
+                    if (recognizer.acceptWaveForm(buffer, read)) {
+                        TranscriptSegment segment = VoskTranscriber.parseResult(recognizer.getResult());
+                        if (segment != null && !segment.text.isEmpty()) {
+                            listener.onSegment(segment);
+                        }
+                    } else {
+                        String partial = VoskTranscriber.parsePartial(recognizer.getPartialResult());
+                        if (!partial.isEmpty()) {
+                            listener.onPartial(partial);
+                        }
+                    }
+                }
                 if (Thread.currentThread().isInterrupted()) {
-                    throw new InterruptedException("Live transcription stopped");
-                }
-                if (read == 0) {
-                    continue;
-                }
-                if (recognizer.acceptWaveForm(buffer, read)) {
-                    TranscriptSegment segment = VoskTranscriber.parseResult(recognizer.getResult());
-                    if (segment != null && !segment.text.isEmpty()) {
-                        listener.onSegment(segment);
-                    }
-                } else {
-                    String partial = VoskTranscriber.parsePartial(recognizer.getPartialResult());
-                    if (!partial.isEmpty()) {
-                        listener.onPartial(partial);
-                    }
+                    break;
                 }
             }
+            // Flush the pending utterance before reporting the stop.
             TranscriptSegment finalSegment = VoskTranscriber.parseResult(recognizer.getFinalResult());
             if (finalSegment != null && !finalSegment.text.isEmpty()) {
                 listener.onSegment(finalSegment);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Live transcription stopped");
             }
         }
     }

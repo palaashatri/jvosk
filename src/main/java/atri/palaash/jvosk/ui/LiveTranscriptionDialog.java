@@ -22,6 +22,7 @@ public class LiveTranscriptionDialog extends JDialog {
     private final StreamingTranscriber streaming;
     private final Consumer<TranscriptSegment> segmentSink;
     private final java.util.function.LongSupplier baseTimeSupplier;
+    private final java.util.function.BooleanSupplier otherWorkflowActive;
     private final JLabel statusLabel = new JLabel("Ready");
     private final JLabel partialLabel = new JLabel(" ");
     private final JTextArea logArea = new JTextArea(8, 50);
@@ -34,11 +35,13 @@ public class LiveTranscriptionDialog extends JDialog {
 
     public LiveTranscriptionDialog(Frame owner, Model model,
                                    java.util.function.LongSupplier baseTimeSupplier,
+                                   java.util.function.BooleanSupplier otherWorkflowActive,
                                    Consumer<TranscriptSegment> segmentSink) {
         super(owner, "Live Transcription", false);
         this.streaming = new StreamingTranscriber(model);
         this.segmentSink = segmentSink;
         this.baseTimeSupplier = baseTimeSupplier;
+        this.otherWorkflowActive = otherWorkflowActive;
 
         setDefaultCloseOperation(DISPOSE_ON_CLOSE);
         JPanel content = new JPanel(new BorderLayout(8, 8));
@@ -86,12 +89,18 @@ public class LiveTranscriptionDialog extends JDialog {
     }
 
     public boolean isRunning() {
-        Thread thread = worker;
-        return thread != null && thread.isAlive();
+        return worker != null;
     }
 
     private void start() {
-        if (isRunning()) {
+        if (worker != null) {
+            return;
+        }
+        if (otherWorkflowActive.getAsBoolean()) {
+            JOptionPane.showMessageDialog(this,
+                    "Another transcription is already running. Stop it first.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
             return;
         }
         StreamingTranscriber.MicrophoneStream opened;
@@ -112,7 +121,8 @@ public class LiveTranscriptionDialog extends JDialog {
         stopButton.setEnabled(true);
         final long offset = Math.max(0, baseTimeSupplier.getAsLong());
 
-        worker = new Thread(() -> {
+        Thread thread = new Thread(() -> {
+            String error = null;
             try (StreamingTranscriber.MicrophoneStream stream = opened) {
                 streaming.transcribe(stream, new TranscriptionListener() {
                     @Override
@@ -136,39 +146,48 @@ public class LiveTranscriptionDialog extends JDialog {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (IOException e) {
-                SwingUtilities.invokeLater(() ->
-                        statusLabel.setText("Error: " + e.getMessage()));
+                error = e.getMessage();
             } finally {
                 microphone = null;
-                SwingUtilities.invokeLater(this::showStopped);
+                Thread finished = Thread.currentThread();
+                String errorMessage = error;
+                SwingUtilities.invokeLater(() -> finishSession(finished, errorMessage));
             }
         }, "LiveTranscriptionThread");
-        worker.setDaemon(true);
-        worker.start();
+        worker = thread;
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Called on the EDT once a session thread has ended; stale sessions are ignored. */
+    private void finishSession(Thread finished, String error) {
+        if (finished != worker) {
+            return;
+        }
+        worker = null;
+        partialLabel.setText(" ");
+        if (error != null) {
+            statusLabel.setText("Error: " + error);
+        } else {
+            statusLabel.setText("Stopped");
+        }
+        startButton.setEnabled(true);
+        stopButton.setEnabled(false);
     }
 
     /** Stops capture; safe to call from the EDT or the window handler. */
     public void stop() {
         Thread thread = worker;
-        if (thread != null) {
-            thread.interrupt();
+        if (thread == null) {
+            return;
         }
+        thread.interrupt();
         StreamingTranscriber.MicrophoneStream stream = microphone;
         if (stream != null) {
             stream.close();
             microphone = null;
         }
-        showStopped();
-    }
-
-    private void showStopped() {
-        partialLabel.setText(" ");
-        if (isRunning()) {
-            return;
-        }
-        statusLabel.setText("Stopped");
-        startButton.setEnabled(true);
-        stopButton.setEnabled(false);
+        statusLabel.setText("Stopping...");
     }
 
     private static String formatTime(long ms) {
