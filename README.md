@@ -52,6 +52,9 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
 
 ### Transcription
 - **Offline Processing**: No internet required, privacy-first
+- **Live Microphone Input**: Speak and watch partial hypotheses; finalized utterances are appended to the transcript with timing
+- **Word-Level Timing and Confidence**: Vosk word times drive tighter SRT/VTT cues and JSON word data; low-confidence words are highlighted
+- **Batch Transcription**: Queue files or a whole folder, write one transcript per file, and keep going when one file fails
 - **Real-time Progress**: Visual feedback during transcription
 - **Accurate Results**: Powered by Vosk speech recognition
 - **Optional Timestamps**: Add `[HH:MM:SS]` timestamps to each segment
@@ -88,13 +91,13 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
 
 In priority order — each is something a user would notice:
 
-1. **Live transcription from the microphone.** Vosk is built for streaming recognition; show words as they are spoken.
-2. **Word-level timing and confidence:** highlight low-confidence words in the transcript and use word times for tighter SRT/VTT cues (Vosk returns both).
-3. **Batch transcription:** drop a folder, get a queue with per-file progress and one transcript per file.
-4. **A real 1.0.0 release:** cut an annotated signed tag (`git tag -s v1.0.0`); GitHub Actions builds per-OS jars and `jpackage` installers and publishes them as release assets. Native packages are unsigned.
+1. **A real 1.0.0 release:** cut an annotated signed tag (`git tag -s v1.0.0`); GitHub Actions builds per-OS jars and `jpackage` installers and publishes them as release assets. Blocked until a GPG signing key and Apple/Windows code-signing certificates are available; native packages are currently unsigned.
 
 ### Recently completed
 
+- Live microphone transcription with partial hypotheses and automatic insertion of finalized utterances.
+- Word-level timing and confidence: low-confidence words are highlighted, SRT/VTT cues are split at word boundaries, and JSON exports include per-word data.
+- Batch transcription: queue files or folders, one transcript per file, continuing after failures.
 - Replaced fragile HTML scraping with Vosk's machine-readable catalogue and a bundled offline snapshot.
 - Added exact download-size and MD5 verification, staged extraction and rollback-safe installation.
 - Added JUnit 5 golden-file tests for every export format and a cross-platform CI workflow.
@@ -140,7 +143,7 @@ mvn -B verify
 mvn -B -Pintegration-tests verify
 ```
 
-The unit suite covers catalogue parsing and offline fallback, install metadata/update detection, legacy metadata migration, archive integrity, resumable downloads, persisted download queues, zip-slip protection, Model Manager update/reinstall/partial-download UI behaviour, and golden-file exports. The integration profile downloads a small official English model, installs and loads it, then transcribes the attributed short WAV fixture. GitHub Actions runs the integration profile on Linux, macOS and Windows with JDK 17 and uploads a platform-specific shaded jar from each runner. Annotated signed `vX.Y.Z` tags additionally build `jpackage` installers and publish a GitHub release.
+The unit suite covers catalogue parsing and offline fallback, install metadata/update detection, legacy metadata migration, archive integrity, resumable downloads, persisted download queues, zip-slip protection, Model Manager update/reinstall/partial-download UI behaviour, Vosk result parsing with word timings and confidence, subtitle cue splitting, batch queue state, and golden-file exports. The integration profile downloads a small official English model, installs and loads it, transcribes the attributed short WAV fixture, and streams the same WAV through the live recognition engine. GitHub Actions runs the integration profile on Linux, macOS and Windows with JDK 17 and uploads a platform-specific shaded jar from each runner. Annotated signed `vX.Y.Z` tags additionally build `jpackage` installers and publish a GitHub release.
 
 Refresh the bundled catalogue intentionally (Python 3 required), review the JSON diff, then commit it with the snapshot date:
 

@@ -3,15 +3,22 @@ package atri.palaash.jvosk.ui;
 import atri.palaash.jvosk.models.ModelManager;
 import atri.palaash.jvosk.models.VoskModel;
 import atri.palaash.jvosk.stt.VoskTranscriber;
+import atri.palaash.jvosk.stt.VoskTranscriber.TranscriptionListener;
 import atri.palaash.jvosk.util.AppIcons;
 import atri.palaash.jvosk.util.AppPreferences;
 import atri.palaash.jvosk.util.AudioInfo;
 import atri.palaash.jvosk.util.MediaFormats;
 import atri.palaash.jvosk.util.TranscriptExporter;
+import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
+import atri.palaash.jvosk.util.TranscriptWord;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.SimpleAttributeSet;
+import javax.swing.text.StyleConstants;
+import javax.swing.text.StyledDocument;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
@@ -19,25 +26,35 @@ import java.awt.datatransfer.DataFlavor;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 public class MainFrame extends JFrame {
 
-    private final JTextArea transcriptArea;
+    /** Words below this Vosk confidence are highlighted in the transcript. */
+    static final double LOW_CONFIDENCE_THRESHOLD = 0.6;
+
+    private final JTextPane transcriptArea;
     private final JLabel statusLabel;
     private final JProgressBar progressBar;
     private final JLabel statsLabel;
     private final JLabel audioInfoLabel;
     private final JPanel dropPanel;
+    private final SimpleAttributeSet plainStyle = new SimpleAttributeSet();
+    private final SimpleAttributeSet lowConfidenceStyle = new SimpleAttributeSet();
+    private final List<TranscriptSegment> currentSegments = new ArrayList<>();
+    private boolean appending;
     
     private VoskTranscriber transcriber;
     private ModelManager modelManager;
-    private SwingWorker<Void, String> currentWorker;
+    private SwingWorker<Void, TranscriptSegment> currentWorker;
     private File currentAudioFile;
     private long transcriptionStartTime;
     private boolean hasUnsavedChanges = false;
     private boolean modelReady = false;
     private Thread modelLoadingThread;
+    private LiveTranscriptionDialog liveDialog;
+    private BatchTranscriptionDialog batchDialog;
     
     // UI Components for actions
     private JButton copyButton;
@@ -92,15 +109,14 @@ public class MainFrame extends JFrame {
         centerPanel.add(dropPanel, BorderLayout.NORTH);
 
         // Transcript area
-        transcriptArea = new JTextArea();
+        transcriptArea = new JTextPane();
         transcriptArea.setEditable(false);
-        transcriptArea.setLineWrap(true);
-        transcriptArea.setWrapStyleWord(true);
         transcriptArea.setFont(new Font("Monospaced", Font.PLAIN, AppPreferences.getFontSize()));
+        configureTranscriptStyles();
         transcriptArea.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
-            public void insertUpdate(javax.swing.event.DocumentEvent e) { updateStats(); hasUnsavedChanges = true; }
-            public void removeUpdate(javax.swing.event.DocumentEvent e) { updateStats(); hasUnsavedChanges = true; }
-            public void changedUpdate(javax.swing.event.DocumentEvent e) { updateStats(); }
+            public void insertUpdate(javax.swing.event.DocumentEvent e) { hasUnsavedChanges = true; if (!appending) updateStats(); }
+            public void removeUpdate(javax.swing.event.DocumentEvent e) { hasUnsavedChanges = true; if (!appending) updateStats(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) { if (!appending) updateStats(); }
         });
 
         JScrollPane scrollPane = new JScrollPane(transcriptArea);
@@ -171,6 +187,61 @@ public class MainFrame extends JFrame {
         startAsyncModelLoading();
     }
     
+    private void configureTranscriptStyles() {
+        int fontSize = AppPreferences.getFontSize();
+        StyleConstants.setFontFamily(plainStyle, "Monospaced");
+        StyleConstants.setFontSize(plainStyle, fontSize);
+        StyleConstants.setFontFamily(lowConfidenceStyle, "Monospaced");
+        StyleConstants.setFontSize(lowConfidenceStyle, fontSize);
+        StyleConstants.setBackground(lowConfidenceStyle, new Color(255, 205, 92));
+        StyleConstants.setForeground(lowConfidenceStyle, Color.BLACK);
+    }
+
+    private void appendToTranscript(String text, boolean lowConfidence) {
+        StyledDocument doc = transcriptArea.getStyledDocument();
+        try {
+            doc.insertString(doc.getLength(), text,
+                    lowConfidence ? lowConfidenceStyle : plainStyle);
+            transcriptArea.setCaretPosition(doc.getLength());
+        } catch (BadLocationException e) {
+            throw new IllegalStateException("Failed to append transcript text", e);
+        }
+    }
+
+    /** Appends one finalized utterance and keeps it for timed exports. */
+    private void appendSegment(TranscriptSegment segment) {
+        if (segment == null || segment.text.isEmpty()) {
+            return;
+        }
+        currentSegments.add(segment);
+        appending = true;
+        try {
+            if (AppPreferences.isShowTimestamps()) {
+                appendToTranscript("[" + formatTimestamp(segment.startTimeMs) + "] ", false);
+            }
+            if (segment.hasWords()) {
+                List<TranscriptWord> words = segment.words;
+                for (int i = 0; i < words.size(); i++) {
+                    TranscriptWord word = words.get(i);
+                    appendToTranscript(word.getWord() + (i < words.size() - 1 ? " " : ""),
+                            word.isLowConfidence(LOW_CONFIDENCE_THRESHOLD));
+                }
+            } else {
+                appendToTranscript(segment.text, false);
+            }
+            appendToTranscript("\n", false);
+        } finally {
+            appending = false;
+        }
+        updateStats();
+        updateButtonStates();
+    }
+
+    private void clearTranscriptArea() {
+        currentSegments.clear();
+        transcriptArea.setText("");
+    }
+
     private void startAsyncModelLoading() {
         setStatus("Loading model...");
         progressBar.setVisible(true);
@@ -247,6 +318,14 @@ public class MainFrame extends JFrame {
         openItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_O, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
         openItem.addActionListener(e -> browseForFile());
         fileMenu.add(openItem);
+
+        JMenuItem liveItem = new JMenuItem("Live Transcription (Microphone)...");
+        liveItem.addActionListener(e -> openLiveTranscription());
+        fileMenu.add(liveItem);
+
+        JMenuItem batchItem = new JMenuItem("Batch Transcribe...");
+        batchItem.addActionListener(e -> openBatchTranscription());
+        fileMenu.add(batchItem);
         
         JMenu recentMenu = new JMenu("Recent Files");
         updateRecentFilesMenu(recentMenu);
@@ -462,12 +541,28 @@ public class MainFrame extends JFrame {
                 JOptionPane.WARNING_MESSAGE);
             return;
         }
+
+        if (liveDialog != null && liveDialog.isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                "Live transcription is running. Stop it before transcribing a file.",
+                "Busy",
+                JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        if (batchDialog != null && batchDialog.isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                "A batch transcription is running. Stop it before transcribing a file.",
+                "Busy",
+                JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         
         currentAudioFile = audioFile;
         AppPreferences.addRecentFile(audioFile.getAbsolutePath());
         updateRecentFilesMenu(null);
         
-        transcriptArea.setText("");
+        clearTranscriptArea();
         hasUnsavedChanges = false;
         
         // Display audio info
@@ -488,33 +583,43 @@ public class MainFrame extends JFrame {
         currentWorker = new SwingWorker<>() {
             @Override
             protected Void doInBackground() throws Exception {
-                transcriber.transcribeFile(audioFile, partial -> {
-                    // Check if cancellation was requested
-                    if (isCancelled() || Thread.currentThread().isInterrupted()) {
-                        return; // Stop processing
+                transcriber.transcribeFile(audioFile, new TranscriptionListener() {
+                    @Override
+                    public void onPartial(String partial) {
+                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                            return;
+                        }
+                        SwingUtilities.invokeLater(() -> {
+                            progressBar.setIndeterminate(false);
+                            progressBar.setString("Transcribing...");
+                            if (!partial.isEmpty()) {
+                                setStatus("Transcribing: " + partial);
+                            }
+                        });
                     }
-                    
-                    SwingUtilities.invokeLater(() -> {
-                        progressBar.setIndeterminate(false);
-                        progressBar.setString("Transcribing...");
-                    });
-                    
-                    String text = partial;
-                    if (AppPreferences.isShowTimestamps()) {
-                        long elapsed = System.currentTimeMillis() - transcriptionStartTime;
-                        text = String.format("[%s] %s", formatTimestamp(elapsed), partial);
+
+                    @Override
+                    public void onSegment(TranscriptSegment segment) {
+                        // Check if cancellation was requested
+                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                            return; // Stop processing
+                        }
+                        SwingUtilities.invokeLater(() -> {
+                            progressBar.setIndeterminate(false);
+                            progressBar.setString("Transcribing...");
+                        });
+                        publish(segment);
                     }
-                    publish(text);
                 });
                 return null;
             }
 
             @Override
-            protected void process(List<String> chunks) {
-                for (String chunk : chunks) {
-                    transcriptArea.append(chunk + "\n");
+            protected void process(List<TranscriptSegment> chunks) {
+                for (TranscriptSegment segment : chunks) {
+                    appendSegment(segment);
                 }
-                int progress = Math.min(90, transcriptArea.getText().length() / 10);
+                int progress = Math.min(90, currentSegments.size() * 5);
                 progressBar.setValue(progress);
             }
 
@@ -543,6 +648,7 @@ public class MainFrame extends JFrame {
                         } else {
                             setStatus("Error: " + errorMsg);
                             transcriptArea.setText("Transcription failed:\n" + errorMsg);
+                            currentSegments.clear();
                             e.printStackTrace();
                         }
                     }
@@ -636,15 +742,30 @@ public class MainFrame extends JFrame {
             AppPreferences.setLastSaveDir(file.getParent());
             
             try {
-                if (format.equals("md")) {
-                    TranscriptExporter.exportAsMarkdown(text, file);
-                } else {
-                    // For formats requiring segments, create simple segments from lines
-                    JOptionPane.showMessageDialog(this,
-                        "Timed exports (SRT/VTT/JSON) require timestamp data.\nSaving as plain text in this format.",
-                        "Info",
-                        JOptionPane.INFORMATION_MESSAGE);
-                    TranscriptExporter.exportAsText(text, file);
+                switch (format) {
+                    case "srt" -> {
+                        if (currentSegments.isEmpty()) {
+                            showNoTimedDataMessage();
+                            return;
+                        }
+                        TranscriptExporter.exportAsSRT(currentSegments, file);
+                    }
+                    case "vtt" -> {
+                        if (currentSegments.isEmpty()) {
+                            showNoTimedDataMessage();
+                            return;
+                        }
+                        TranscriptExporter.exportAsVTT(currentSegments, file);
+                    }
+                    case "json" -> {
+                        if (currentSegments.isEmpty()) {
+                            showNoTimedDataMessage();
+                            return;
+                        }
+                        TranscriptExporter.exportAsJSON(currentSegments, file);
+                    }
+                    case "md" -> TranscriptExporter.exportAsMarkdown(text, file);
+                    default -> TranscriptExporter.exportAsText(text, file);
                 }
                 setStatus("Exported: " + file.getName());
             } catch (Exception e) {
@@ -654,6 +775,13 @@ public class MainFrame extends JFrame {
                     JOptionPane.ERROR_MESSAGE);
             }
         }
+    }
+
+    private void showNoTimedDataMessage() {
+        JOptionPane.showMessageDialog(this,
+            "Timed exports (SRT/VTT/JSON) need a completed transcription with timing data.",
+            "No Timing Data",
+            JOptionPane.INFORMATION_MESSAGE);
     }
 
     private void clearTranscript() {
@@ -669,6 +797,7 @@ public class MainFrame extends JFrame {
         }
         
         transcriptArea.setText("");
+        currentSegments.clear();
         audioInfoLabel.setText("No file selected");
         currentAudioFile = null;
         hasUnsavedChanges = false;
@@ -721,6 +850,23 @@ public class MainFrame extends JFrame {
         int newSize = Math.max(8, Math.min(32, currentSize + delta));
         AppPreferences.setFontSize(newSize);
         transcriptArea.setFont(new Font("Monospaced", Font.PLAIN, newSize));
+        StyleConstants.setFontSize(plainStyle, newSize);
+        StyleConstants.setFontSize(lowConfidenceStyle, newSize);
+        reRenderSegments();
+    }
+
+    /** Rebuilds the transcript with the current font and timestamp settings. */
+    private void reRenderSegments() {
+        if (currentWorker != null) {
+            // A transcription is appending live; new segments pick up the style.
+            return;
+        }
+        boolean dirty = hasUnsavedChanges;
+        List<TranscriptSegment> segments = new ArrayList<>(currentSegments);
+        transcriptArea.setText("");
+        currentSegments.clear();
+        segments.forEach(this::appendSegment);
+        hasUnsavedChanges = dirty;
     }
 
     private void updateStats() {
@@ -843,6 +989,81 @@ public class MainFrame extends JFrame {
             switchToModel(selectedModel);
         }
     }
+
+    private void openLiveTranscription() {
+        if (!modelReady || transcriber == null || transcriber.getModel() == null) {
+            JOptionPane.showMessageDialog(this,
+                    "The speech model is still loading. Please wait...",
+                    "Model Loading",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (currentWorker != null && !currentWorker.isDone()) {
+            JOptionPane.showMessageDialog(this,
+                    "A transcription is already in progress. Please wait or cancel it first.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (batchDialog != null && batchDialog.isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "A batch transcription is running. Stop it before going live.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (liveDialog != null && liveDialog.isDisplayable()) {
+            // Reuse the open window; replacing the reference would leave an
+            // untracked dialog that can still start inserting segments.
+            liveDialog.toFront();
+            return;
+        }
+        liveDialog = new LiveTranscriptionDialog(this, transcriber.getModel(),
+                this::transcriptEndMs,
+                () -> (currentWorker != null && !currentWorker.isDone())
+                        || (batchDialog != null && batchDialog.isRunning()),
+                segment -> appendSegment(segment));
+        liveDialog.setVisible(true);
+    }
+
+    /** End of the transcript so far, used to keep live-session timings in order. */
+    private long transcriptEndMs() {
+        return currentSegments.isEmpty()
+                ? 0
+                : currentSegments.get(currentSegments.size() - 1).endTimeMs;
+    }
+
+    private void openBatchTranscription() {
+        if (!modelReady || transcriber == null) {
+            JOptionPane.showMessageDialog(this,
+                    "The speech model is still loading. Please wait...",
+                    "Model Loading",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (currentWorker != null && !currentWorker.isDone()) {
+            JOptionPane.showMessageDialog(this,
+                    "A transcription is already in progress. Please wait or cancel it first.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (liveDialog != null && liveDialog.isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "Live transcription is running. Stop it before starting a batch.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (batchDialog != null && batchDialog.isDisplayable()) {
+            batchDialog.toFront();
+            return;
+        }
+        batchDialog = new BatchTranscriptionDialog(this, transcriber,
+                () -> (currentWorker != null && !currentWorker.isDone())
+                        || (liveDialog != null && liveDialog.isRunning()));
+        batchDialog.setVisible(true);
+    }
     
     private void switchModel() {
         List<VoskModel> installedModels = modelManager.getInstalledModels();
@@ -873,6 +1094,25 @@ public class MainFrame extends JFrame {
     }
     
     private void switchToModel(VoskModel model) {
+        if (liveDialog != null && liveDialog.isDisplayable()) {
+            if (liveDialog.isRunning()) {
+                JOptionPane.showMessageDialog(this,
+                        "Live transcription is running. Stop it before switching models.",
+                        "Busy",
+                        JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            // The window holds the current Model; close it before that model is replaced.
+            liveDialog.dispose();
+            liveDialog = null;
+        }
+        if (batchDialog != null && batchDialog.isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "A batch transcription is running. Stop it before switching models.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         String modelPath = modelManager.getModelsDirectory()
                 .resolve(model.getName())
                 .toString();
