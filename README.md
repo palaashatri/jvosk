@@ -75,7 +75,7 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
   - `Cmd/Ctrl+±` - Adjust font size
   - `Cmd/Ctrl+P` - Play from the cursor
   - `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` - Undo / redo an edit
-  - `Esc` - Stop transcription or playback
+  - `Esc` - Stop file transcription or playback
 - **Statistics**: Word count, character count, WPM
 - **Recent Files**: Quick access to previously transcribed files
 - **Audio Info**: Display duration, format, sample rate

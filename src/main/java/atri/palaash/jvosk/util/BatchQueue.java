@@ -86,12 +86,20 @@ public class BatchQueue {
         if (directory == null || !directory.isDirectory()) {
             return files;
         }
-        collect(directory, nameFilter, files);
+        collect(directory, nameFilter, files, new java.util.HashSet<>());
         return files;
     }
 
     private static void collect(File directory, java.util.function.Predicate<String> nameFilter,
-                                List<File> files) {
+                                List<File> files, Set<java.nio.file.Path> visited) {
+        try {
+            // Symlinks can loop back; descend into each real directory once.
+            if (!visited.add(directory.toPath().toRealPath())) {
+                return;
+            }
+        } catch (java.io.IOException e) {
+            return;
+        }
         File[] children = directory.listFiles();
         if (children == null) {
             return;
@@ -99,7 +107,7 @@ public class BatchQueue {
         java.util.Arrays.sort(children, java.util.Comparator.comparing(File::getName));
         for (File child : children) {
             if (child.isDirectory()) {
-                collect(child, nameFilter, files);
+                collect(child, nameFilter, files, visited);
             } else if (nameFilter.test(child.getName())) {
                 files.add(child);
             }

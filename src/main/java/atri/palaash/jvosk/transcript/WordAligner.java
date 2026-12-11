@@ -6,6 +6,7 @@ import atri.palaash.jvosk.util.TranscriptWord;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Carries word timings over to edited text, so a correction still produces
@@ -13,7 +14,15 @@ import java.util.Locale;
  */
 public final class WordAligner {
 
+    private static final Pattern SPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern NOT_WORD = Pattern.compile("[^\\p{L}\\p{M}\\p{N}]");
+
     private WordAligner() {}
+
+    /** The one definition of a word, for alignment, counts and playback. */
+    public static String[] words(String text) {
+        return SPACE.splitAsStream(text).filter(word -> !word.isEmpty()).toArray(String[]::new);
+    }
 
     /**
      * Returns {@code original} with its words replaced by those of {@code text}.
@@ -25,13 +34,15 @@ public final class WordAligner {
         if (original.text.equals(text)) {
             return original;
         }
-        String trimmed = text.trim();
-        if (trimmed.isEmpty() || !original.hasWords()) {
+        String trimmed = text.strip();
+        String[] tokens = words(text);
+        if (tokens.length == 0 || !original.hasWords()) {
             return new TranscriptSegment(trimmed, original.startTimeMs, original.endTimeMs);
         }
-        String[] tokens = trimmed.split("\\s+");
         List<TranscriptWord> old = original.words;
-        int[][] common = commonSuffixLengths(tokens, old);
+        String[] left = java.util.Arrays.stream(tokens).map(WordAligner::normalize).toArray(String[]::new);
+        String[] right = old.stream().map(w -> normalize(w.getWord())).toArray(String[]::new);
+        int[][] common = commonSuffixLengths(left, right);
 
         List<TranscriptWord> result = new ArrayList<>(tokens.length);
         int token = 0;
@@ -39,7 +50,7 @@ public final class WordAligner {
         int gapToken = 0;
         int gapWord = 0;
         while (token < tokens.length && word < old.size()) {
-            if (same(tokens[token], old.get(word))) {
+            if (same(left[token], right[word])) {
                 fill(result, tokens, gapToken, token, original, gapWord, word);
                 TranscriptWord kept = old.get(word);
                 double confidence = tokens[token].equals(kept.getWord()) ? kept.getConfidence() : 1.0;
@@ -81,11 +92,11 @@ public final class WordAligner {
         }
     }
 
-    private static int[][] commonSuffixLengths(String[] tokens, List<TranscriptWord> words) {
-        int[][] length = new int[tokens.length + 1][words.size() + 1];
-        for (int t = tokens.length - 1; t >= 0; t--) {
-            for (int w = words.size() - 1; w >= 0; w--) {
-                length[t][w] = same(tokens[t], words.get(w))
+    private static int[][] commonSuffixLengths(String[] left, String[] right) {
+        int[][] length = new int[left.length + 1][right.length + 1];
+        for (int t = left.length - 1; t >= 0; t--) {
+            for (int w = right.length - 1; w >= 0; w--) {
+                length[t][w] = same(left[t], right[w])
                         ? length[t + 1][w + 1] + 1
                         : Math.max(length[t + 1][w], length[t][w + 1]);
             }
@@ -93,12 +104,11 @@ public final class WordAligner {
         return length;
     }
 
-    private static boolean same(String token, TranscriptWord word) {
-        String left = normalize(token);
-        return !left.isEmpty() && left.equals(normalize(word.getWord()));
+    private static boolean same(String left, String right) {
+        return !left.isEmpty() && left.equals(right);
     }
 
     private static String normalize(String value) {
-        return value.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{M}\\p{N}]", "");
+        return NOT_WORD.matcher(value.toLowerCase(Locale.ROOT)).replaceAll("");
     }
 }

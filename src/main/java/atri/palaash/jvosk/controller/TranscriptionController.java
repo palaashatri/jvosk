@@ -42,8 +42,10 @@ public class TranscriptionController {
 
     private Activity activity = Activity.IDLE;
     private ModelHandle model;
-    private volatile Path activeModel;
-    private volatile Path loadingModel;
+    /** Published together so another thread never sees a half-finished switch. */
+    private record Models(Path active, Path loading) {}
+
+    private volatile Models models = new Models(null, null);
     private Thread fileThread;
     private volatile boolean cancelRequested;
 
@@ -69,13 +71,14 @@ public class TranscriptionController {
     }
 
     public Path activeModel() {
-        return activeModel;
+        return models.active();
     }
 
     /** True for the loaded model and the one being loaded. Thread-safe. */
     public boolean isModelInUse(Path directory) {
         Path target = directory.toAbsolutePath().normalize();
-        return matches(activeModel, target) || matches(loadingModel, target);
+        Models current = models;
+        return matches(current.active(), target) || matches(current.loading(), target);
     }
 
     private static boolean matches(Path candidate, Path target) {
@@ -105,7 +108,7 @@ public class TranscriptionController {
                     if (path == null) {
                         continue;
                     }
-                    loadingModel = path;
+                    models = new Models(models.active(), path);
                     loaded = loader.load(path);
                     from = path;
                     break;
@@ -123,9 +126,8 @@ public class TranscriptionController {
                         model.close();
                     }
                     model = result;
-                    activeModel = resultPath;
                 }
-                loadingModel = null;
+                models = new Models(result != null ? resultPath : models.active(), null);
                 setActivity(Activity.IDLE);
                 done.accept(error);
             });

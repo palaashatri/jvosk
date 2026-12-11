@@ -6,14 +6,20 @@ import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.SourceDataLine;
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Streams a PCM WAV from a given position, without loading it into memory. */
 public class AudioPlayer {
 
     private Thread thread;
+    private AtomicBoolean stopped;
+    private volatile SourceDataLine activeLine;
 
     public synchronized void play(File wav, long fromMs, java.util.function.Consumer<Exception> onError) {
         stop();
+        // A flag per playback: SourceDataLine.write can swallow an interrupt.
+        AtomicBoolean cancel = new AtomicBoolean();
+        stopped = cancel;
         thread = new Thread(() -> {
             try (AudioInputStream audio = AudioSystem.getAudioInputStream(wav)) {
                 AudioFormat format = audio.getFormat();
@@ -21,20 +27,21 @@ public class AudioPlayer {
                         audio.getFrameLength() * format.getFrameSize()));
                 try (SourceDataLine line = AudioSystem.getSourceDataLine(format)) {
                     line.open(format);
+                    activeLine = line;
                     line.start();
                     byte[] buffer = new byte[4096 - 4096 % format.getFrameSize()];
                     int read;
-                    while (!Thread.currentThread().isInterrupted() && (read = audio.read(buffer)) > 0) {
+                    while (!cancel.get() && (read = audio.read(buffer)) > 0) {
                         line.write(buffer, 0, read);
                     }
-                    if (Thread.currentThread().isInterrupted()) {
-                        line.flush();
-                    } else {
+                    if (!cancel.get()) {
                         line.drain();
                     }
                 }
             } catch (Exception e) {
-                onError.accept(e);
+                if (!cancel.get()) {
+                    onError.accept(e);
+                }
             }
         }, "AudioPlayback");
         thread.setDaemon(true);
@@ -42,10 +49,19 @@ public class AudioPlayer {
     }
 
     public synchronized void stop() {
-        if (thread != null) {
-            thread.interrupt();
-            thread = null;
+        if (thread == null) {
+            return;
         }
+        stopped.set(true);
+        SourceDataLine line = activeLine;
+        if (line != null) {
+            line.stop();
+            line.flush();
+            line.close();
+            activeLine = null;
+        }
+        thread.interrupt();
+        thread = null;
     }
 
     public synchronized boolean isPlaying() {

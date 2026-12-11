@@ -17,9 +17,18 @@ public final class ThemeSupport {
 
     private ThemeSupport() {}
 
-    /** Installs the theme and refreshes every open window. */
+    /** Installs the theme and refreshes every open window. May block briefly for SYSTEM. */
     public static void apply(Mode mode) {
-        if (mode == Mode.DARK || mode == Mode.SYSTEM && systemPrefersDark()) {
+        install(isDark(mode));
+    }
+
+    /** Asks the operating system when needed, so call off the UI thread where possible. */
+    public static boolean isDark(Mode mode) {
+        return mode == Mode.DARK || mode == Mode.SYSTEM && systemPrefersDark();
+    }
+
+    public static void install(boolean dark) {
+        if (dark) {
             FlatMacDarkLaf.setup();
         } else {
             FlatMacLightLaf.setup();
@@ -38,8 +47,20 @@ public final class ThemeSupport {
                     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                     "/v", "AppsUseLightTheme")));
         }
-        return parseGnome(run(List.of("gsettings", "get", "org.gnome.desktop.interface", "color-scheme")))
-                || parseGnome(run(List.of("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme")));
+        return gnomePrefersDark(
+                run(List.of("gsettings", "get", "org.gnome.desktop.interface", "color-scheme")),
+                () -> run(List.of("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme")));
+    }
+
+    /** An explicit colour scheme wins; the GTK theme name is only a fallback. */
+    static boolean gnomePrefersDark(String colorScheme, java.util.function.Supplier<String> gtkTheme) {
+        if (colorScheme.contains("prefer-dark")) {
+            return true;
+        }
+        if (colorScheme.contains("prefer-light")) {
+            return false;
+        }
+        return parseGnome(gtkTheme.get());
     }
 
     static boolean parseMac(String output) {

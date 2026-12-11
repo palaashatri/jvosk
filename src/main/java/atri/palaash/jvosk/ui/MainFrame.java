@@ -44,6 +44,7 @@ public class MainFrame extends JFrame {
     private AudioInfo mediaInfo;
     private File playbackWav;
     private boolean preparingPlayback;
+    private int playbackRequest;
     private LiveTranscriptionDialog liveDialog;
     private BatchTranscriptionDialog batchDialog;
 
@@ -144,7 +145,7 @@ public class MainFrame extends JFrame {
             JRadioButtonMenuItem choice = new JRadioButtonMenuItem(label, AppPreferences.getTheme() == mode);
             choice.addActionListener(e -> {
                 AppPreferences.setTheme(mode);
-                ThemeSupport.apply(mode);
+                applyTheme(mode);
             });
             themes.add(choice);
             theme.add(choice);
@@ -174,6 +175,23 @@ public class MainFrame extends JFrame {
         models.add(item("Manage Models...", KeyStroke.getKeyStroke(KeyEvent.VK_M, shifted), this::openModelManager));
         bar.add(models);
         return bar;
+    }
+
+    private static void applyTheme(ThemeSupport.Mode mode) {
+        if (mode != ThemeSupport.Mode.SYSTEM) {
+            ThemeSupport.apply(mode);
+            return;
+        }
+        Thread thread = new Thread(() -> {
+            boolean dark = ThemeSupport.isDark(mode);
+            SwingUtilities.invokeLater(() -> {
+                if (AppPreferences.getTheme() == mode) {
+                    ThemeSupport.install(dark);
+                }
+            });
+        }, "ThemeDetection");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private static JMenu menu(String title, int mnemonic) {
@@ -366,6 +384,7 @@ public class MainFrame extends JFrame {
 
     private void stopCurrent() {
         player.stop();
+        cancelPendingPlayback();
         if (controller.activity() == Activity.FILE) {
             controller.cancelFile();
             statusBar.setStatus("Stopping...");
@@ -421,7 +440,9 @@ public class MainFrame extends JFrame {
         }
         preparingPlayback = true;
         statusBar.setStatus("Preparing audio...");
+        updateActions();
         File source = mediaFile;
+        int request = ++playbackRequest;
         Thread thread = new Thread(() -> {
             File wav = null;
             String failure = null;
@@ -435,7 +456,7 @@ public class MainFrame extends JFrame {
             File ready = wav;
             String error = failure;
             SwingUtilities.invokeLater(() -> {
-                if (!source.equals(mediaFile)) {
+                if (request != playbackRequest) {
                     delete(ready, source);
                     return;
                 }
@@ -460,11 +481,19 @@ public class MainFrame extends JFrame {
         updateActions();
     }
 
+    private void cancelPendingPlayback() {
+        if (preparingPlayback) {
+            preparingPlayback = false;
+            playbackRequest++;
+            statusBar.setStatus("Playback cancelled");
+        }
+    }
+
     private void resetPlayback() {
         player.stop();
+        cancelPendingPlayback();
         delete(playbackWav, mediaFile);
         playbackWav = null;
-        preparingPlayback = false;
     }
 
     private static void delete(File temporary, File source) {
@@ -486,7 +515,7 @@ public class MainFrame extends JFrame {
 
     /** @return true if the transcript was written */
     private boolean save(String format) {
-        if (transcript.segments().isEmpty()) {
+        if (transcript.isEmpty()) {
             JOptionPane.showMessageDialog(this, "No transcript to save", "Info", JOptionPane.INFORMATION_MESSAGE);
             return false;
         }
@@ -533,7 +562,9 @@ public class MainFrame extends JFrame {
     }
 
     private void clearTranscript() {
-        if (controller.activity() == Activity.FILE || !confirmDiscard()) {
+        // A live session keeps its time offset, so it must stop first.
+        if (controller.activity() == Activity.FILE || controller.activity() == Activity.LIVE
+                || !confirmDiscard()) {
             return;
         }
         resetPlayback();
@@ -607,11 +638,12 @@ public class MainFrame extends JFrame {
         }
         boolean hasText = !transcript.isEmpty();
         toolBar.open.setEnabled(controller.isIdle() && controller.hasModel());
-        toolBar.stop.setEnabled(playing || controller.activity() == Activity.FILE);
+        toolBar.stop.setEnabled(playing || preparingPlayback || controller.activity() == Activity.FILE);
         toolBar.play.setEnabled(hasText && mediaFile != null);
         toolBar.copy.setEnabled(hasText);
         toolBar.save.setEnabled(hasText);
-        toolBar.clear.setEnabled(hasText && controller.activity() != Activity.FILE);
+        toolBar.clear.setEnabled(hasText && controller.activity() != Activity.FILE
+                && controller.activity() != Activity.LIVE);
         toolBar.setModelSelectionEnabled(controller.isIdle());
     }
 

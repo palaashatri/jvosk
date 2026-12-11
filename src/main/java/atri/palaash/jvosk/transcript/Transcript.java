@@ -130,7 +130,6 @@ public class Transcript {
     }
 
     private static int countWords(String text) {
-        String trimmed = text.trim();
-        return trimmed.isEmpty() ? 0 : trimmed.split("\\s+").length;
+        return WordAligner.words(text).length;
     }
 }

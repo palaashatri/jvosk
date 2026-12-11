@@ -120,7 +120,7 @@ public class LiveTranscriptionDialog extends JDialog {
         try {
             int chosen = deviceBox.getSelectedIndex();
             opened = StreamingTranscriber.openMicrophone(chosen <= 0 ? null : devices.get(chosen - 1));
-        } catch (LineUnavailableException | IllegalArgumentException e) {
+        } catch (LineUnavailableException | RuntimeException e) {
             controller.release(Activity.LIVE);
             JOptionPane.showMessageDialog(this,
                     "Could not open the microphone:\n" + e.getMessage(),

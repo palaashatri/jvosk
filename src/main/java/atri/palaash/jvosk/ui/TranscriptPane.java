@@ -1,6 +1,7 @@
 package atri.palaash.jvosk.ui;
 
 import atri.palaash.jvosk.transcript.Transcript;
+import atri.palaash.jvosk.transcript.WordAligner;
 import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
 import atri.palaash.jvosk.util.TranscriptWord;
 
@@ -9,6 +10,7 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.text.*;
+import javax.swing.undo.CompoundEdit;
 import javax.swing.undo.UndoManager;
 import java.awt.*;
 import java.awt.event.InputEvent;
@@ -28,6 +30,7 @@ public class TranscriptPane extends JTextPane {
     private final Transcript transcript;
     private final UndoManager undo = new UndoManager();
     private boolean programmatic;
+    private CompoundEdit group;
     private Runnable onChange = () -> {};
     private java.util.function.IntConsumer onWordClicked = offset -> {};
 
@@ -54,7 +57,11 @@ public class TranscriptPane extends JTextPane {
         });
         document.addUndoableEditListener(e -> {
             if (!programmatic) {
-                undo.addEdit(e.getEdit());
+                if (group != null) {
+                    group.addEdit(e.getEdit());
+                } else {
+                    undo.addEdit(e.getEdit());
+                }
             }
         });
         int menu = menuMask();
@@ -95,6 +102,24 @@ public class TranscriptPane extends JTextPane {
     /** Receives the document offset of a Ctrl/Cmd-click. */
     void setOnWordClicked(java.util.function.IntConsumer listener) {
         this.onWordClicked = listener;
+    }
+
+    /** A replacement removes then inserts; undo both together. */
+    @Override
+    public void replaceSelection(String content) {
+        if (programmatic || group != null) {
+            super.replaceSelection(content);
+            return;
+        }
+        CompoundEdit replacement = new CompoundEdit();
+        group = replacement;
+        try {
+            super.replaceSelection(content);
+        } finally {
+            group = null;
+            replacement.end();
+            undo.addEdit(replacement);
+        }
     }
 
     void undo() {
@@ -165,16 +190,12 @@ public class TranscriptPane extends JTextPane {
         }
         Element line = getDocument().getDefaultRootElement().getElement(row);
         String before = textBetween(line.getStartOffset(), Math.max(line.getStartOffset(), offset));
-        String trimmed = before.stripLeading();
-        int index = 0;
-        for (int i = 1; i < trimmed.length(); i++) {
-            if (Character.isWhitespace(trimmed.charAt(i - 1)) && !Character.isWhitespace(trimmed.charAt(i))) {
-                index++;
-            }
-        }
-        // A caret just after a space belongs to the following word.
-        if (!trimmed.isEmpty() && Character.isWhitespace(trimmed.charAt(trimmed.length() - 1))) {
-            index++;
+        int index = WordAligner.words(before).length;
+        // Inside a word it is the last one counted; after a separator it is the next.
+        boolean inWord = !before.isEmpty()
+                && WordAligner.words(before + "x").length == WordAligner.words(before).length;
+        if (inWord) {
+            index--;
         }
         return segment.words.get(Math.min(index, segment.words.size() - 1)).getStartTimeMs();
     }

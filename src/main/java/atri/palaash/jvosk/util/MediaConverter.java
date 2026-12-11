@@ -13,6 +13,7 @@ import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -55,7 +56,8 @@ public final class MediaConverter {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("Conversion cancelled by user");
         }
-        File tempWav = File.createTempFile("jvosk_", ".wav");
+        // Files.createTempFile is owner-only; decoded audio may be private.
+        File tempWav = Files.createTempFile("jvosk_", ".wav").toFile();
         tempWav.deleteOnExit();
         try {
             AudioAttributes audio = new AudioAttributes();
@@ -133,7 +135,11 @@ public final class MediaConverter {
             // The process may not exist yet, so keep asking until the thread ends.
             while (encoding.isAlive()) {
                 encoder.abortEncoding();
-                encoding.join(100);
+                try {
+                    encoding.join(100);
+                } catch (InterruptedException repeated) {
+                    // Stop pressed again: keep aborting until FFmpeg is gone.
+                }
             }
             throw e;
         }

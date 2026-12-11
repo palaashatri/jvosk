@@ -36,8 +36,9 @@ class TranscriptPaneTest {
             assertEquals("hello there", transcript.get(0).text);
             assertEquals("second line", transcript.get(1).text);
             pane.undo();
-            pane.undo();
             assertEquals("hello world", transcript.get(0).text);
+            pane.redo();
+            assertEquals("hello there", transcript.get(0).text);
         });
     }
 
@@ -62,6 +63,17 @@ class TranscriptPaneTest {
             assertEquals(500, pane.timeAt(6));
             assertEquals(500, pane.timeAt(9));
             assertEquals(1000, pane.timeAt(15));
+        });
+    }
+
+    @Test
+    void unicodeSpacesSeparateWordsEverywhere() throws Exception {
+        onEdt(() -> {
+            TranscriptPane pane = pane();
+            pane.select(5, 6);
+            pane.replaceSelection("\u2003");
+            assertEquals(2, transcript.get(0).words.size());
+            assertEquals(500, pane.timeAt(8));
         });
     }
 

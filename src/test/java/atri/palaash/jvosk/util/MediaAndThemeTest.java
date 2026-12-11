@@ -42,6 +42,10 @@ class MediaAndThemeTest {
     void muLawConvertsToRecognizerFormat() throws Exception {
         File converted = MediaConverter.toPcmWav(wav("phone.wav", ulaw(), 8000), false);
         assertTrue(MediaConverter.isRecognizerWav(converted));
+        if (converted.toPath().getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(
+                    java.nio.file.Files.getPosixFilePermissions(converted.toPath())));
+        }
         assertTrue(converted.delete());
     }
 
@@ -71,6 +75,7 @@ class MediaAndThemeTest {
         assertTrue(conversion.isAlive(), "conversion finished before it could be interrupted");
         long interrupted = System.nanoTime();
         conversion.interrupt();
+        conversion.interrupt(); // Stop pressed twice
         conversion.join(10_000);
         assertFalse(conversion.isAlive());
         assertInstanceOf(InterruptedException.class, outcome.get());
@@ -84,6 +89,26 @@ class MediaAndThemeTest {
         queue.addFiles(List.of(a), dir.toFile(), "txt");
         queue.changeExtension("srt", dir.toFile());
         assertEquals("a.srt", queue.getEntries().get(0).getOutput().getName());
+    }
+
+    @Test
+    void folderScanSurvivesSymlinkLoops() throws Exception {
+        java.nio.file.Path folder = java.nio.file.Files.createDirectory(dir.resolve("media"));
+        java.nio.file.Files.createFile(folder.resolve("a.wav"));
+        try {
+            java.nio.file.Files.createSymbolicLink(folder.resolve("loop1"), folder);
+            java.nio.file.Files.createSymbolicLink(folder.resolve("loop2"), folder);
+        } catch (IOException | UnsupportedOperationException e) {
+            org.junit.jupiter.api.Assumptions.abort("symlinks are not available");
+        }
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
+                () -> assertEquals(1, BatchQueue.collectFiles(folder.toFile(), MediaFormats::isSupported).size()));
+    }
+
+    @Test
+    void explicitGnomeSchemeBeatsTheThemeName() {
+        assertFalse(ThemeSupport.gnomePrefersDark("'prefer-light'", () -> "'Adwaita-dark'"));
+        assertTrue(ThemeSupport.gnomePrefersDark("'default'", () -> "'Adwaita-dark'"));
     }
 
     @Test
