@@ -39,25 +39,23 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
 - **Multiple Formats**: WAV, MP3, M4A, FLAC, OGG, AAC, WMA, OPUS plus video (MP4, MKV, MOV, WEBM, AVI)
 - **Automatic Conversion**: Bundled JAVE/FFmpeg extracts audio from video; no host ffmpeg
 - **Speech enhance**: optional View-menu filter (speech-band high/low-pass + loudness normalize) to reduce music/noise before recognition
-- **Drag & Drop**: Drag audio or video files into the app
+- **Drag & Drop**: Drop a file anywhere in the window to transcribe it, or several to batch them
 - **File Browser**: Standard file picker with format filtering
 
 ![Transcribing an MP4 video with the bundled JAVE FFmpeg](docs/screenshots/transcript-video.png)
 
-*An MP4 video is converted and transcribed offline; the status line reports the model and completion time.*
-
-![View menu with Enhance Speech enabled](docs/screenshots/enhance-speech.png)
-
-*Optional speech-band filtering is toggled from the View menu before transcription.*
+*An MP4 video transcribed offline. Highlighted words are the ones the model was least sure of.*
 
 ### Transcription
 - **Offline Processing**: No internet required, privacy-first
-- **Live Microphone Input**: Speak and watch partial hypotheses; finalized utterances are appended to the transcript with timing
+- **Live Microphone Input**: Pick a microphone, watch its level and partial hypotheses; finalized utterances are appended to the transcript with timing
 - **Word-Level Timing and Confidence**: Vosk word times drive tighter SRT/VTT cues and JSON word data; low-confidence words are highlighted
-- **Batch Transcription**: Queue files or a whole folder, write one transcript per file, and keep going when one file fails
-- **Real-time Progress**: Visual feedback during transcription
+- **Batch Transcription**: Queue or drop files and folders, run up to four at once, write one transcript per file, and keep going when one file fails
+- **Editable Transcript**: Correct words in place with undo and redo; edits carry into every export and unchanged words keep their timing
+- **Playback**: `Cmd/Ctrl`-click a word to hear it, or play from the cursor
+- **Real Progress**: Percentage of the audio recognized so far
 - **Accurate Results**: Powered by Vosk speech recognition
-- **Optional Timestamps**: Add `[HH:MM:SS]` timestamps to each segment
+- **Optional Timestamps**: A timestamp column beside the transcript, also included in text and Markdown exports
 
 ### Export Options
 - **Plain Text** (.txt)
@@ -66,8 +64,8 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
 - **Markdown** (.md)
 
 ### User Interface
-- **Modern Design**: Clean, professional interface with FlatLaf
-- **Dark Mode**: System-aware dark/light theme toggle
+- **Layout**: Toolbar with the model selector, the transcript, and one status bar
+- **Theme**: Follow the system setting, or choose light or dark
 - **Keyboard Shortcuts**: Streamlined workflow
   - `Cmd/Ctrl+O` - Open file
   - `Cmd/Ctrl+S` - Save transcript
@@ -75,6 +73,9 @@ Built with Java Swing and FlatLaf for a polished, cross-platform UI with **multi
   - `Cmd/Ctrl+Shift+C` - Copy to clipboard
   - `Cmd/Ctrl+Shift+M` - Manage models
   - `Cmd/Ctrl+±` - Adjust font size
+  - `Cmd/Ctrl+P` - Play from the cursor
+  - `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` - Undo / redo an edit
+  - `Esc` - Stop file transcription or playback
 - **Statistics**: Word count, character count, WPM
 - **Recent Files**: Quick access to previously transcribed files
 - **Audio Info**: Display duration, format, sample rate
@@ -222,9 +223,7 @@ time Model Manager opens. Large models show a confirmation prompt before downloa
 ### Switching Models
 
 **Quick Switch:**
-1. Menu: Models → Switch Model...
-2. Select from installed models
-3. Confirm selection
+Choose an installed model from the **Model** selector in the toolbar.
 
 **Or via Model Manager:**
 1. Open Model Manager
@@ -287,6 +286,8 @@ time Model Manager opens. Large models show a confirmation prompt before downloa
 - `ModelManager`: Persists install metadata; resumes partial downloads, verifies size/checksum, stages extraction, and installs with rollback
 - `ModelManagerDialog`: UI for managing models (catalogue and download work runs off the Swing EDT)
 - `VoskTranscriber`: Converts audio and runs recognition with the selected model
+- `TranscriptionController`: Owns the loaded model and allows one activity (file, live or batch) at a time
+- `Transcript`: Recognized segments plus the user's edits
 
 **Model Storage:**
 - Models are stored in `~/.jvosk/models/` (`%USERPROFILE%\.jvosk\models` on Windows)

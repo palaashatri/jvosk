@@ -1,20 +1,18 @@
 package atri.palaash.jvosk.ui;
 
-import atri.palaash.jvosk.stt.VoskTranscriber;
-import atri.palaash.jvosk.stt.VoskTranscriber.TranscriptionListener;
+import atri.palaash.jvosk.controller.BatchRunner;
+import atri.palaash.jvosk.controller.ModelHandle;
+import atri.palaash.jvosk.controller.TranscriptionController;
+import atri.palaash.jvosk.controller.TranscriptionController.Activity;
 import atri.palaash.jvosk.util.AppPreferences;
 import atri.palaash.jvosk.util.BatchQueue;
 import atri.palaash.jvosk.util.MediaFormats;
-import atri.palaash.jvosk.util.TranscriptExporter;
-import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.io.File;
-import java.io.IOException;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -32,8 +30,11 @@ public class BatchTranscriptionDialog extends JDialog {
             {"Markdown (.md)", "md"}
     };
 
-    private final VoskTranscriber transcriber;
-    private final java.util.function.BooleanSupplier otherWorkflowActive;
+    private final TranscriptionController controller;
+    private final java.util.function.BooleanSupplier enhanceSpeech;
+    private final JSpinner parallelism = new JSpinner(new SpinnerNumberModel(
+            Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() / 2)),
+            1, BatchRunner.MAX_PARALLELISM, 1));
     private final BatchQueue queue = new BatchQueue();
     private final DefaultListModel<BatchQueue.Entry> listModel = new DefaultListModel<>();
     private final JList<BatchQueue.Entry> fileList = new JList<>(listModel);
@@ -49,16 +50,13 @@ public class BatchTranscriptionDialog extends JDialog {
     private final JProgressBar progressBar = new JProgressBar();
     private final JLabel statusLabel = new JLabel("Ready");
 
-    private SwingWorker<Void, BatchQueue.Entry> worker;
-    private boolean running;
-    private int lastFormatIndex;
-    private int runGeneration;
+    private BatchRunner runner;
 
-    public BatchTranscriptionDialog(Frame owner, VoskTranscriber transcriber,
-                                    java.util.function.BooleanSupplier otherWorkflowActive) {
+    public BatchTranscriptionDialog(Frame owner, TranscriptionController controller,
+                                    java.util.function.BooleanSupplier enhanceSpeech) {
         super(owner, "Batch Transcription", false);
-        this.transcriber = transcriber;
-        this.otherWorkflowActive = otherWorkflowActive;
+        this.controller = controller;
+        this.enhanceSpeech = enhanceSpeech;
 
         setDefaultCloseOperation(DISPOSE_ON_CLOSE);
         JPanel content = new JPanel(new BorderLayout(8, 8));
@@ -106,6 +104,8 @@ public class BatchTranscriptionDialog extends JDialog {
         JPanel formatPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         formatPanel.add(new JLabel("Format:"));
         formatPanel.add(formatBox);
+        formatPanel.add(new JLabel("Files at once:"));
+        formatPanel.add(parallelism);
         top.add(formatPanel, BorderLayout.SOUTH);
         content.add(top, BorderLayout.NORTH);
 
@@ -122,9 +122,7 @@ public class BatchTranscriptionDialog extends JDialog {
         stopButton.setEnabled(false);
         JButton closeButton = new JButton("Close");
         closeButton.addActionListener(e -> {
-            if (running) {
-                stop();
-            }
+            stop();
             dispose();
         });
         actions.add(startButton);
@@ -136,37 +134,19 @@ public class BatchTranscriptionDialog extends JDialog {
         addWindowListener(new java.awt.event.WindowAdapter() {
             @Override
             public void windowClosing(java.awt.event.WindowEvent e) {
-                if (running) {
-                    stop();
-                }
+                stop();
             }
         });
 
         formatBox.addActionListener(e -> {
-            int selected = formatBox.getSelectedIndex();
-            if (listModel.isEmpty()) {
-                lastFormatIndex = selected;
-                return;
-            }
-            int choice = JOptionPane.showConfirmDialog(this,
-                    "Changing the format clears the current file list. Continue?",
-                    "Change Format",
-                    JOptionPane.YES_NO_OPTION);
-            if (choice != JOptionPane.YES_OPTION) {
-                formatBox.setSelectedIndex(lastFormatIndex);
-                return;
-            }
-            queue.clear();
-            listModel.clear();
-            lastFormatIndex = selected;
+            queue.changeExtension(extension(), outputDirectory());
+            fileList.repaint();
         });
+        FileDropHandler.install(content, this::addPaths);
+        FileDropHandler.install(fileList, this::addPaths);
 
         setSize(760, 520);
         setLocationRelativeTo(owner);
-    }
-
-    public boolean isRunning() {
-        return running;
     }
 
     private String extension() {
@@ -206,6 +186,23 @@ public class BatchTranscriptionDialog extends JDialog {
         File folder = chooser.getSelectedFile();
         AppPreferences.setLastOpenDir(folder.getParent());
         addToQueue(BatchQueue.collectFiles(folder, MediaFormats::isSupported));
+    }
+
+    /** Queues dropped files and the supported files inside dropped folders. */
+    void addPaths(List<File> paths) {
+        if (runner != null) {
+            statusLabel.setText("Stop the batch before adding files");
+            return;
+        }
+        List<File> files = new ArrayList<>();
+        for (File path : paths) {
+            if (path.isDirectory()) {
+                files.addAll(BatchQueue.collectFiles(path, MediaFormats::isSupported));
+            } else if (MediaFormats.isSupported(path.getName())) {
+                files.add(path);
+            }
+        }
+        addToQueue(files);
     }
 
     private void addToQueue(List<File> files) {
@@ -255,14 +252,7 @@ public class BatchTranscriptionDialog extends JDialog {
     }
 
     private void start() {
-        if (running) {
-            return;
-        }
-        if (otherWorkflowActive.getAsBoolean()) {
-            JOptionPane.showMessageDialog(this,
-                    "Another transcription is already running. Stop it first.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
+        if (runner != null) {
             return;
         }
         File output = outputDirectory();
@@ -273,157 +263,60 @@ public class BatchTranscriptionDialog extends JDialog {
                     JOptionPane.ERROR_MESSAGE);
             return;
         }
-        if (queue.count(BatchQueue.Status.QUEUED) == 0) {
+        int total = queue.count(BatchQueue.Status.QUEUED);
+        if (total == 0) {
             JOptionPane.showMessageDialog(this,
                     "Add files to the queue first.",
                     "Nothing to Transcribe",
                     JOptionPane.INFORMATION_MESSAGE);
             return;
         }
+        ModelHandle model = controller.claim(Activity.BATCH);
+        if (model == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Wait for the model to load and any other transcription to stop.",
+                    "Busy",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
 
-        running = true;
         queue.retarget(output);
         setControlsEnabled(false);
         stopButton.setEnabled(true);
-        progressBar.setMaximum(queue.getEntries().size());
+        int alreadyFinished = finishedCount();
+        progressBar.setMaximum(total);
         progressBar.setValue(0);
-        final int generation = ++runGeneration;
-        final List<BatchQueue.Entry> runEntries = List.copyOf(queue.getEntries());
+        progressBar.setString("0/" + total);
 
-        worker = new SwingWorker<>() {
-            @Override
-            protected Void doInBackground() {
-                BatchQueue.Entry entry;
-                while (!isCancelled() && (entry = queue.next()) != null) {
-                    publish(entry);
-                    try {
-                        transcribeOne(entry);
-                        queue.markDone(entry);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    } catch (Exception e) {
-                        queue.markFailed(entry, e.getMessage());
-                    }
-                    publish(entry);
-                }
-                return null;
-            }
-
-            @Override
-            protected void process(List<BatchQueue.Entry> chunks) {
-                if (generation != runGeneration) {
-                    return;
-                }
-                fileList.repaint();
-                int finished = queue.count(BatchQueue.Status.DONE)
-                        + queue.count(BatchQueue.Status.FAILED)
-                        + queue.count(BatchQueue.Status.CANCELLED);
-                progressBar.setValue(finished);
-                progressBar.setString(finished + "/" + progressBar.getMaximum());
-                BatchQueue.Entry last = chunks.get(chunks.size() - 1);
-                statusLabel.setText(last.toString());
-            }
-
-            @Override
-            protected void done() {
-                if (isCancelled()) {
-                    // Only this run's entries: a new run may already be queued.
-                    queue.cancel(runEntries);
-                }
-                if (generation != runGeneration) {
-                    return;
-                }
-                running = false;
-                worker = null;
-                setControlsEnabled(true);
-                stopButton.setEnabled(false);
-                fileList.repaint();
-                if (isCancelled()) {
-                    statusLabel.setText("Stopped");
-                } else {
-                    statusLabel.setText(String.format("Finished: %d done, %d failed",
-                            queue.count(BatchQueue.Status.DONE),
-                            queue.count(BatchQueue.Status.FAILED)));
-                }
-            }
-        };
-        worker.execute();
-    }
-
-    private void transcribeOne(BatchQueue.Entry entry) throws Exception {
-        StringBuilder text = new StringBuilder();
-        List<TranscriptSegment> segments = new ArrayList<>();
-        transcriber.transcribeFile(entry.getInput(), new TranscriptionListener() {
-            @Override
-            public void onSegment(TranscriptSegment segment) {
-                if (segment.text.isEmpty()) {
-                    return;
-                }
-                if (text.length() > 0) {
-                    text.append('\n');
-                }
-                text.append(segment.text);
-                segments.add(segment);
-            }
+        runner = new BatchRunner(queue, model, enhanceSpeech.getAsBoolean(), SwingUtilities::invokeLater);
+        runner.start((Integer) parallelism.getValue(), entry -> {
+            fileList.repaint();
+            int finished = finishedCount() - alreadyFinished;
+            progressBar.setValue(finished);
+            progressBar.setString(finished + "/" + total);
+            statusLabel.setText(entry.toString());
+        }, cancelled -> {
+            runner = null;
+            controller.release(Activity.BATCH);
+            setControlsEnabled(true);
+            stopButton.setEnabled(false);
+            fileList.repaint();
+            statusLabel.setText(cancelled ? "Stopped" : String.format("Finished: %d done, %d failed",
+                    queue.count(BatchQueue.Status.DONE),
+                    queue.count(BatchQueue.Status.FAILED)));
         });
-
-        File output = entry.getOutput();
-        if (text.toString().isBlank()) {
-            throw new IOException("No speech recognized");
-        }
-        if (output.getParentFile() != null) {
-            Files.createDirectories(output.getParentFile().toPath());
-        }
-        String extension = BatchQueue.extensionOf(output.getName());
-        String content;
-        switch (extension) {
-            case "srt" -> {
-                requireSegments(segments);
-                content = TranscriptExporter.toSRT(segments);
-            }
-            case "vtt" -> {
-                requireSegments(segments);
-                content = TranscriptExporter.toVTT(segments);
-            }
-            case "json" -> {
-                requireSegments(segments);
-                content = TranscriptExporter.toJSON(segments);
-            }
-            case "md" -> content = TranscriptExporter.toMarkdown(text.toString());
-            default -> content = TranscriptExporter.toText(text.toString());
-        }
-        writeExclusive(output, content);
     }
 
-    /**
-     * Creates the output only if it does not exist yet, so a file that appeared
-     * after the queue reserved the name is never truncated.
-     */
-    private static void writeExclusive(File output, String content) throws IOException {
-        java.nio.file.Path target = output.toPath();
-        try {
-            Files.writeString(target, content, java.nio.charset.StandardCharsets.UTF_8,
-                    java.nio.file.StandardOpenOption.CREATE_NEW,
-                    java.nio.file.StandardOpenOption.WRITE);
-        } catch (java.nio.file.FileAlreadyExistsException e) {
-            throw new IOException("Output file already exists: " + output.getName(), e);
-        } catch (IOException e) {
-            Files.deleteIfExists(target);
-            throw e;
-        }
-    }
-
-    private static void requireSegments(List<TranscriptSegment> segments) throws IOException {
-        if (segments.isEmpty()) {
-            throw new IOException("No speech recognized");
-        }
+    private int finishedCount() {
+        return queue.count(BatchQueue.Status.DONE)
+                + queue.count(BatchQueue.Status.FAILED)
+                + queue.count(BatchQueue.Status.CANCELLED);
     }
 
     private void stop() {
-        SwingWorker<Void, BatchQueue.Entry> current = worker;
-        if (current != null) {
-            current.cancel(true);
+        if (runner != null) {
+            runner.cancel();
+            statusLabel.setText("Stopping...");
         }
     }
 
@@ -434,6 +327,7 @@ public class BatchTranscriptionDialog extends JDialog {
         clearButton.setEnabled(enabled);
         startButton.setEnabled(enabled);
         formatBox.setEnabled(enabled);
+        parallelism.setEnabled(enabled);
         outputField.setEnabled(enabled);
     }
 }

@@ -1,7 +1,6 @@
 package atri.palaash.jvosk.util;
 
 import ws.schild.jave.Encoder;
-import ws.schild.jave.EncoderException;
 import ws.schild.jave.MultimediaObject;
 import ws.schild.jave.encode.ArgType;
 import ws.schild.jave.encode.AudioAttributes;
@@ -9,10 +8,14 @@ import ws.schild.jave.encode.EncodingArgument;
 import ws.schild.jave.encode.EncodingAttributes;
 import ws.schild.jave.encode.SimpleArgument;
 
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioSystem;
+import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 /**
@@ -31,12 +34,31 @@ public final class MediaConverter {
 
     private MediaConverter() {}
 
+    /** True when the file can be fed to the recognizer without conversion. */
+    public static boolean isRecognizerWav(File file) {
+        if (!"wav".equals(MediaFormats.extensionOf(file.getName()))) {
+            return false;
+        }
+        try {
+            AudioFormat format = AudioSystem.getAudioFileFormat(file).getFormat();
+            return format.getEncoding() == AudioFormat.Encoding.PCM_SIGNED
+                    && format.getSampleRate() == 16000
+                    && format.getSampleSizeInBits() == 16
+                    && format.getChannels() == 1
+                    && !format.isBigEndian();
+        } catch (UnsupportedAudioFileException | IOException e) {
+            return false;
+        }
+    }
+
     public static File toPcmWav(File source, boolean enhanceSpeech)
             throws IOException, InterruptedException {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("Conversion cancelled by user");
         }
-        File tempWav = File.createTempFile("jvosk_", ".wav");
+        // Files.createTempFile is owner-only; decoded audio may be private.
+        File tempWav = Files.createTempFile("jvosk_", ".wav").toFile();
+        tempWav.deleteOnExit();
         try {
             AudioAttributes audio = new AudioAttributes();
             audio.setCodec("pcm_s16le");
@@ -55,25 +77,76 @@ public final class MediaConverter {
                 return Stream.of("-vn");
             });
 
-            Encoder encoder = new Encoder();
-            encoder.encode(List.of(new MultimediaObject(source)), tempWav, attrs, null, List.of(extra));
+            encodeInterruptibly(source, tempWav, attrs, extra);
 
             if (Thread.currentThread().isInterrupted()) {
-                Files.deleteIfExists(tempWav.toPath());
+                discard(tempWav);
                 throw new InterruptedException("Conversion cancelled by user");
             }
             return tempWav;
-        } catch (EncoderException e) {
-            Files.deleteIfExists(tempWav.toPath());
-            throw new IOException(
-                    "Media conversion failed. The file may be corrupted or in an unsupported format.\n"
-                            + "Error: " + e.getMessage(), e);
         } catch (IOException | InterruptedException e) {
-            Files.deleteIfExists(tempWav.toPath());
+            discard(tempWav);
             throw e;
         } catch (RuntimeException e) {
-            Files.deleteIfExists(tempWav.toPath());
+            discard(tempWav);
             throw e;
+        }
+    }
+
+    /**
+     * Removes a temporary file without ever replacing the exception that led
+     * here. Windows keeps the file locked briefly after FFmpeg is killed.
+     */
+    private static void discard(File temporary) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (temporary.delete() || !temporary.exists()) {
+                return;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        // Already registered with deleteOnExit.
+    }
+
+    /**
+     * JAVE blocks while FFmpeg runs and ignores interrupts, so encode on a
+     * helper thread and abort the process if the caller is interrupted.
+     */
+    private static void encodeInterruptibly(File source, File target, EncodingAttributes attrs,
+                                            EncodingArgument extra)
+            throws IOException, InterruptedException {
+        Encoder encoder = new Encoder();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        Thread encoding = new Thread(() -> {
+            try {
+                encoder.encode(List.of(new MultimediaObject(source)), target, attrs, null, List.of(extra));
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        }, "MediaConversion");
+        encoding.start();
+        try {
+            encoding.join();
+        } catch (InterruptedException e) {
+            // The process may not exist yet, so keep asking until the thread ends.
+            while (encoding.isAlive()) {
+                encoder.abortEncoding();
+                try {
+                    encoding.join(100);
+                } catch (InterruptedException repeated) {
+                    // Stop pressed again: keep aborting until FFmpeg is gone.
+                }
+            }
+            throw e;
+        }
+        if (failure.get() != null) {
+            throw new IOException(
+                    "Media conversion failed. The file may be corrupted or in an unsupported format.\n"
+                            + "Error: " + failure.get().getMessage(), failure.get());
         }
     }
 }
