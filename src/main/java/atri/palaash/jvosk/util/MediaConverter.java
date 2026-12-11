@@ -13,7 +13,6 @@ import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -79,17 +78,36 @@ public final class MediaConverter {
             encodeInterruptibly(source, tempWav, attrs, extra);
 
             if (Thread.currentThread().isInterrupted()) {
-                Files.deleteIfExists(tempWav.toPath());
+                discard(tempWav);
                 throw new InterruptedException("Conversion cancelled by user");
             }
             return tempWav;
         } catch (IOException | InterruptedException e) {
-            Files.deleteIfExists(tempWav.toPath());
+            discard(tempWav);
             throw e;
         } catch (RuntimeException e) {
-            Files.deleteIfExists(tempWav.toPath());
+            discard(tempWav);
             throw e;
         }
+    }
+
+    /**
+     * Removes a temporary file without ever replacing the exception that led
+     * here. Windows keeps the file locked briefly after FFmpeg is killed.
+     */
+    private static void discard(File temporary) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (temporary.delete() || !temporary.exists()) {
+                return;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        // Already registered with deleteOnExit.
     }
 
     /**
@@ -117,7 +135,6 @@ public final class MediaConverter {
                 encoder.abortEncoding();
                 encoding.join(100);
             }
-            Files.deleteIfExists(target.toPath());
             throw e;
         }
         if (failure.get() != null) {
