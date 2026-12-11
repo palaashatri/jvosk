@@ -1,85 +1,56 @@
 package atri.palaash.jvosk.ui;
 
+import atri.palaash.jvosk.audio.AudioPlayer;
+import atri.palaash.jvosk.controller.TranscriptionController;
+import atri.palaash.jvosk.controller.TranscriptionController.Activity;
+import atri.palaash.jvosk.controller.VoskModelHandle;
 import atri.palaash.jvosk.models.ModelManager;
 import atri.palaash.jvosk.models.VoskModel;
-import atri.palaash.jvosk.stt.VoskTranscriber;
-import atri.palaash.jvosk.stt.VoskTranscriber.TranscriptionListener;
-import atri.palaash.jvosk.util.AppIcons;
-import atri.palaash.jvosk.util.AppPreferences;
-import atri.palaash.jvosk.util.AudioInfo;
-import atri.palaash.jvosk.util.MediaFormats;
-import atri.palaash.jvosk.util.TranscriptExporter;
+import atri.palaash.jvosk.transcript.Transcript;
+import atri.palaash.jvosk.util.*;
 import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
-import atri.palaash.jvosk.util.TranscriptWord;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
-import javax.swing.filechooser.FileNameExtensionFilter;
-import javax.swing.text.BadLocationException;
-import javax.swing.text.SimpleAttributeSet;
-import javax.swing.text.StyleConstants;
-import javax.swing.text.StyledDocument;
 import java.awt.*;
-import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
-import java.awt.datatransfer.DataFlavor;
+import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
+import java.util.function.Supplier;
 
+/** Main window: wires the transcript view to the {@link TranscriptionController}. */
 public class MainFrame extends JFrame {
 
-    /** Words below this Vosk confidence are highlighted in the transcript. */
-    static final double LOW_CONFIDENCE_THRESHOLD = 0.6;
+    private static final String BUNDLED_MODEL = "models/vosk-model-small-en-us-0.15";
 
-    private final JTextPane transcriptArea;
-    private final JLabel statusLabel;
-    private final JProgressBar progressBar;
-    private final JLabel statsLabel;
-    private final JLabel audioInfoLabel;
-    private final JPanel dropPanel;
-    private final SimpleAttributeSet plainStyle = new SimpleAttributeSet();
-    private final SimpleAttributeSet lowConfidenceStyle = new SimpleAttributeSet();
-    private final List<TranscriptSegment> currentSegments = new ArrayList<>();
-    private boolean appending;
-    
-    private VoskTranscriber transcriber;
-    private ModelManager modelManager;
-    private SwingWorker<Void, TranscriptSegment> currentWorker;
-    private File currentAudioFile;
-    private long transcriptionStartTime;
-    private boolean hasUnsavedChanges = false;
-    private boolean modelReady = false;
-    private Thread modelLoadingThread;
+    private final ModelManager modelManager;
+    private final TranscriptionController controller =
+            new TranscriptionController(VoskModelHandle::load, SwingUtilities::invokeLater);
+    private final Transcript transcript = new Transcript();
+    private final TranscriptPane transcriptPane = new TranscriptPane(transcript);
+    private final TimestampGutter gutter = new TimestampGutter(transcriptPane, transcript);
+    private final JScrollPane scrollPane = new JScrollPane(transcriptPane);
+    private final MainToolBar toolBar = new MainToolBar();
+    private final StatusBar statusBar = new StatusBar();
+    private final JMenu recentMenu = new JMenu("Recent Files");
+    private final AudioPlayer player = new AudioPlayer();
+    private final Timer playbackWatch = new Timer(300, e -> updateActions());
+
+    private File mediaFile;
+    private AudioInfo mediaInfo;
+    private File playbackWav;
+    private boolean preparingPlayback;
     private LiveTranscriptionDialog liveDialog;
     private BatchTranscriptionDialog batchDialog;
-    
-    // UI Components for actions
-    private JButton copyButton;
-    private JButton saveButton;
-    private JButton clearButton;
-    private JButton browseButton;
-    private JCheckBoxMenuItem timestampMenuItem;
-    private JCheckBoxMenuItem darkModeMenuItem;
-    private JCheckBoxMenuItem enhanceSpeechMenuItem;
 
-    public MainFrame() {
-        this(null);
-    }
-    
     public MainFrame(ModelManager modelManager) {
         super("jvosk – Speech-to-Text");
-
-        // Initialize model manager
-        if (modelManager == null) {
-            this.modelManager = new ModelManager("models");
-        } else {
-            this.modelManager = modelManager;
-        }
-
-        // Don't initialize transcriber yet - will be done async
+        this.modelManager = modelManager;
+        modelManager.setInUseCheck(controller::isModelInUse);
 
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
         addWindowListener(new java.awt.event.WindowAdapter() {
@@ -88,1141 +59,575 @@ public class MainFrame extends JFrame {
                 handleExit();
             }
         });
-        
-        setSize(900, 700);
+        setSize(960, 700);
+        setMinimumSize(new Dimension(820, 420));
         AppIcons.apply(this);
         setLocationRelativeTo(null);
-
-        // Create menu bar
         setJMenuBar(createMenuBar());
 
-        // Main content panel
-        JPanel content = new JPanel(new BorderLayout(8, 8));
-        content.setBorder(new EmptyBorder(8, 8, 8, 8));
+        JPanel content = new JPanel(new BorderLayout());
+        content.add(toolBar, BorderLayout.NORTH);
+        content.add(scrollPane, BorderLayout.CENTER);
+        content.add(statusBar, BorderLayout.SOUTH);
         setContentPane(content);
+        scrollPane.setBorder(BorderFactory.createMatteBorder(1, 0, 1, 0, new Color(128, 128, 128, 60)));
+        setFontSize(AppPreferences.getFontSize());
+        showTimestamps(AppPreferences.isShowTimestamps());
 
-        // Center: Drop zone + transcript
-        JPanel centerPanel = new JPanel(new BorderLayout(8, 8));
-        
-        // Drop zone with better visuals
-        dropPanel = createDropPanel();
-        centerPanel.add(dropPanel, BorderLayout.NORTH);
+        wireActions();
+        controller.addObserver(this::updateActions);
+        refreshModelList();
+        updateRecentFilesMenu();
+        updateActions();
+        updateDetails();
+        loadStartupModel();
+    }
 
-        // Transcript area
-        transcriptArea = new JTextPane();
-        transcriptArea.setEditable(false);
-        transcriptArea.setFont(new Font("Monospaced", Font.PLAIN, AppPreferences.getFontSize()));
-        configureTranscriptStyles();
-        transcriptArea.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
-            public void insertUpdate(javax.swing.event.DocumentEvent e) { hasUnsavedChanges = true; if (!appending) updateStats(); }
-            public void removeUpdate(javax.swing.event.DocumentEvent e) { hasUnsavedChanges = true; if (!appending) updateStats(); }
-            public void changedUpdate(javax.swing.event.DocumentEvent e) { if (!appending) updateStats(); }
+    private void wireActions() {
+        toolBar.open.addActionListener(e -> browseForFile());
+        toolBar.live.addActionListener(e -> openLiveTranscription());
+        toolBar.batch.addActionListener(e -> openBatchTranscription());
+        toolBar.stop.addActionListener(e -> stopCurrent());
+        toolBar.play.addActionListener(e -> playFrom(transcriptPane.getCaretPosition()));
+        toolBar.copy.addActionListener(e -> copyToClipboard());
+        toolBar.save.addActionListener(e -> save("txt"));
+        toolBar.clear.addActionListener(e -> clearTranscript());
+        toolBar.onModelChosen(name -> switchModel(modelManager.getModelsDirectory().resolve(name)));
+        transcriptPane.setOnChange(() -> {
+            updateActions();
+            updateDetails();
         });
-
-        JScrollPane scrollPane = new JScrollPane(transcriptArea);
-        scrollPane.setBorder(BorderFactory.createTitledBorder("Transcript"));
-        centerPanel.add(scrollPane, BorderLayout.CENTER);
-
-        content.add(centerPanel, BorderLayout.CENTER);
-
-        // Bottom: Status + Progress + Stats + Buttons
-        JPanel bottomPanel = new JPanel(new BorderLayout(4, 4));
-        
-        audioInfoLabel = new JLabel("No file selected");
-        audioInfoLabel.setBorder(new EmptyBorder(2, 0, 2, 0));
-        bottomPanel.add(audioInfoLabel, BorderLayout.NORTH);
-        
-        statusLabel = new JLabel("Ready");
-        progressBar = new JProgressBar();
-        progressBar.setStringPainted(true);
-        progressBar.setVisible(false);
-        
-        JPanel statusPanel = new JPanel(new BorderLayout(8, 0));
-        statusPanel.add(statusLabel, BorderLayout.WEST);
-        statusPanel.add(progressBar, BorderLayout.CENTER);
-        bottomPanel.add(statusPanel, BorderLayout.CENTER);
-        
-        statsLabel = new JLabel("Words: 0 | Characters: 0");
-        statsLabel.setHorizontalAlignment(SwingConstants.RIGHT);
-        JPanel statsPanel = new JPanel(new BorderLayout());
-        statsPanel.add(statsLabel, BorderLayout.WEST);
-        
-        // Action buttons panel
-        JPanel actionPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 2));
-        
-        copyButton = new JButton("Copy");
-        copyButton.setToolTipText("Copy to clipboard");
-        copyButton.addActionListener(e -> copyToClipboard());
-        styleButton(copyButton, new Color(52, 152, 219));
-        actionPanel.add(copyButton);
-        
-        saveButton = new JButton("Save");
-        saveButton.setToolTipText("Save transcript (Cmd/Ctrl+S)");
-        saveButton.addActionListener(e -> saveTranscript());
-        styleButton(saveButton, new Color(46, 204, 113));
-        actionPanel.add(saveButton);
-        
-        clearButton = new JButton("Clear");
-        clearButton.setToolTipText("Clear transcript (Cmd/Ctrl+N)");
-        clearButton.addActionListener(e -> clearTranscript());
-        styleButton(clearButton, new Color(231, 76, 60));
-        actionPanel.add(clearButton);
-        
-        statsPanel.add(actionPanel, BorderLayout.EAST);
-        bottomPanel.add(statsPanel, BorderLayout.SOUTH);
-
-        content.add(bottomPanel, BorderLayout.SOUTH);
-
-        // Setup keyboard shortcuts
-        setupKeyboardShortcuts();
-        
-        // Apply dark mode if saved
-        if (AppPreferences.isDarkMode()) {
-            setDarkMode(true);
-        }
-        
-        updateButtonStates();
-        
-        // Load model in background thread after GUI is visible
-        startAsyncModelLoading();
-    }
-    
-    private void configureTranscriptStyles() {
-        int fontSize = AppPreferences.getFontSize();
-        StyleConstants.setFontFamily(plainStyle, "Monospaced");
-        StyleConstants.setFontSize(plainStyle, fontSize);
-        StyleConstants.setFontFamily(lowConfidenceStyle, "Monospaced");
-        StyleConstants.setFontSize(lowConfidenceStyle, fontSize);
-        StyleConstants.setBackground(lowConfidenceStyle, new Color(255, 205, 92));
-        StyleConstants.setForeground(lowConfidenceStyle, Color.BLACK);
-    }
-
-    private void appendToTranscript(String text, boolean lowConfidence) {
-        StyledDocument doc = transcriptArea.getStyledDocument();
-        try {
-            doc.insertString(doc.getLength(), text,
-                    lowConfidence ? lowConfidenceStyle : plainStyle);
-            transcriptArea.setCaretPosition(doc.getLength());
-        } catch (BadLocationException e) {
-            throw new IllegalStateException("Failed to append transcript text", e);
-        }
-    }
-
-    /** Appends one finalized utterance and keeps it for timed exports. */
-    private void appendSegment(TranscriptSegment segment) {
-        if (segment == null || segment.text.isEmpty()) {
-            return;
-        }
-        currentSegments.add(segment);
-        appending = true;
-        try {
-            if (AppPreferences.isShowTimestamps()) {
-                appendToTranscript("[" + formatTimestamp(segment.startTimeMs) + "] ", false);
-            }
-            if (segment.hasWords()) {
-                List<TranscriptWord> words = segment.words;
-                for (int i = 0; i < words.size(); i++) {
-                    TranscriptWord word = words.get(i);
-                    appendToTranscript(word.getWord() + (i < words.size() - 1 ? " " : ""),
-                            word.isLowConfidence(LOW_CONFIDENCE_THRESHOLD));
-                }
-            } else {
-                appendToTranscript(segment.text, false);
-            }
-            appendToTranscript("\n", false);
-        } finally {
-            appending = false;
-        }
-        updateStats();
-        updateButtonStates();
-    }
-
-    private void clearTranscriptArea() {
-        currentSegments.clear();
-        transcriptArea.setText("");
-    }
-
-    private void startAsyncModelLoading() {
-        setStatus("Loading model...");
-        progressBar.setVisible(true);
-        progressBar.setIndeterminate(true);
-        progressBar.setString("Initializing model in background...");
-        
-        modelLoadingThread = new Thread(() -> {
-            try {
-                String modelPath = AppPreferences.getSelectedModel();
-                try {
-                    this.transcriber = new VoskTranscriber(modelPath);
-                } catch (Exception e) {
-                    // A checksum-verified catalogue rename can move the selected
-                    // folder while this thread starts. Retry the updated path.
-                    String updatedPath = AppPreferences.getSelectedModel();
-                    if (!updatedPath.equals(modelPath) && new File(updatedPath).isDirectory()) {
-                        this.transcriber = new VoskTranscriber(updatedPath);
-                    } else {
-                        // Try default model location
-                        File modelDir = new File("models/vosk-model-small-en-us-0.15");
-                        if (modelDir.exists()) {
-                            this.transcriber = new VoskTranscriber(modelDir.getAbsolutePath());
-                            AppPreferences.setSelectedModel(modelDir.getAbsolutePath());
-                        } else {
-                            // No model found
-                            this.transcriber = null;
-                            SwingUtilities.invokeLater(() -> {
-                                setStatus("No speech model found");
-                                progressBar.setVisible(false);
-                                JOptionPane.showMessageDialog(MainFrame.this,
-                                        "No speech model found. Please download a model first.\n\n" +
-                                        "Opening Model Manager...",
-                                        "Model Required",
-                                        JOptionPane.WARNING_MESSAGE);
-                                openModelManager();
-                            });
-                            return;
-                        }
-                    }
-                }
-                applyEnhanceSpeech();
-                
-                // Model loaded successfully
-                SwingUtilities.invokeLater(() -> {
-                    modelReady = true;
-                    setStatus("Ready");
-                    progressBar.setVisible(false);
-                    updateButtonStates();
-                });
-            } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> {
-                    setStatus("Error loading model");
-                    progressBar.setVisible(false);
-                    JOptionPane.showMessageDialog(MainFrame.this,
-                            "Failed to initialize model:\n" + e.getMessage(),
-                            "Error",
-                            JOptionPane.ERROR_MESSAGE);
-                });
-                e.printStackTrace();
-            }
-        }, "ModelLoadingThread");
-        modelLoadingThread.setDaemon(true);
-        modelLoadingThread.start();
+        transcriptPane.setOnWordClicked(this::playFrom);
+        FileDropHandler.install(getRootPane(), this::openDropped);
+        FileDropHandler.install(transcriptPane, this::openDropped);
+        getRootPane().registerKeyboardAction(e -> stopCurrent(),
+                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), JComponent.WHEN_IN_FOCUSED_WINDOW);
     }
 
     private JMenuBar createMenuBar() {
-        JMenuBar menuBar = new JMenuBar();
+        int menu = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        int shifted = menu | InputEvent.SHIFT_DOWN_MASK;
+        JMenuBar bar = new JMenuBar();
 
-        // File Menu
-        JMenu fileMenu = new JMenu("File");
-        fileMenu.setMnemonic(KeyEvent.VK_F);
-        
-        JMenuItem openItem = new JMenuItem("Open Audio or Video File...");
-        openItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_O, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        openItem.addActionListener(e -> browseForFile());
-        fileMenu.add(openItem);
+        JMenu file = menu("File", KeyEvent.VK_F);
+        file.add(item("Open Audio or Video File...", KeyStroke.getKeyStroke(KeyEvent.VK_O, menu), this::browseForFile));
+        file.add(item("Live Transcription (Microphone)...", null, this::openLiveTranscription));
+        file.add(item("Batch Transcribe...", null, this::openBatchTranscription));
+        file.add(recentMenu);
+        file.addSeparator();
+        file.add(item("Save Transcript...", KeyStroke.getKeyStroke(KeyEvent.VK_S, menu), () -> save("txt")));
+        JMenu export = new JMenu("Export As");
+        export.add(item("Subtitle (SRT)", null, () -> save("srt")));
+        export.add(item("WebVTT", null, () -> save("vtt")));
+        export.add(item("JSON", null, () -> save("json")));
+        export.add(item("Markdown", null, () -> save("md")));
+        file.add(export);
+        file.addSeparator();
+        file.add(item("Exit", KeyStroke.getKeyStroke(KeyEvent.VK_Q, menu), this::handleExit));
+        bar.add(file);
 
-        JMenuItem liveItem = new JMenuItem("Live Transcription (Microphone)...");
-        liveItem.addActionListener(e -> openLiveTranscription());
-        fileMenu.add(liveItem);
+        JMenu edit = menu("Edit", KeyEvent.VK_E);
+        edit.add(item("Undo", null, () -> transcriptPane.undo()));
+        edit.add(item("Redo", null, () -> transcriptPane.redo()));
+        edit.addSeparator();
+        edit.add(item("Copy Transcript", KeyStroke.getKeyStroke(KeyEvent.VK_C, shifted), this::copyToClipboard));
+        edit.add(item("Clear Transcript", KeyStroke.getKeyStroke(KeyEvent.VK_N, menu), this::clearTranscript));
+        edit.add(item("Play From Cursor", KeyStroke.getKeyStroke(KeyEvent.VK_P, menu),
+                () -> playFrom(transcriptPane.getCaretPosition())));
+        bar.add(edit);
 
-        JMenuItem batchItem = new JMenuItem("Batch Transcribe...");
-        batchItem.addActionListener(e -> openBatchTranscription());
-        fileMenu.add(batchItem);
-        
-        JMenu recentMenu = new JMenu("Recent Files");
-        updateRecentFilesMenu(recentMenu);
-        fileMenu.add(recentMenu);
-        
-        fileMenu.addSeparator();
-        
-        JMenuItem saveItem = new JMenuItem("Save Transcript...");
-        saveItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_S, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        saveItem.addActionListener(e -> saveTranscript());
-        fileMenu.add(saveItem);
-        
-        JMenu exportMenu = new JMenu("Export As");
-        JMenuItem exportSRT = new JMenuItem("Subtitle (SRT)");
-        exportSRT.addActionListener(e -> exportAs("srt"));
-        JMenuItem exportVTT = new JMenuItem("WebVTT");
-        exportVTT.addActionListener(e -> exportAs("vtt"));
-        JMenuItem exportJSON = new JMenuItem("JSON");
-        exportJSON.addActionListener(e -> exportAs("json"));
-        JMenuItem exportMD = new JMenuItem("Markdown");
-        exportMD.addActionListener(e -> exportAs("md"));
-        exportMenu.add(exportSRT);
-        exportMenu.add(exportVTT);
-        exportMenu.add(exportJSON);
-        exportMenu.add(exportMD);
-        fileMenu.add(exportMenu);
-        
-        fileMenu.addSeparator();
-        
-        JMenuItem exitItem = new JMenuItem("Exit");
-        exitItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_Q, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        exitItem.addActionListener(e -> handleExit());
-        fileMenu.add(exitItem);
-        
-        menuBar.add(fileMenu);
-
-        // Edit Menu
-        JMenu editMenu = new JMenu("Edit");
-        editMenu.setMnemonic(KeyEvent.VK_E);
-        
-        JMenuItem copyItem = new JMenuItem("Copy Transcript");
-        copyItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_C, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx() | KeyEvent.SHIFT_DOWN_MASK));
-        copyItem.addActionListener(e -> copyToClipboard());
-        editMenu.add(copyItem);
-        
-        JMenuItem clearItem = new JMenuItem("Clear Transcript");
-        clearItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_N, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        clearItem.addActionListener(e -> clearTranscript());
-        editMenu.add(clearItem);
-        
-        menuBar.add(editMenu);
-
-        // View Menu
-        JMenu viewMenu = new JMenu("View");
-        viewMenu.setMnemonic(KeyEvent.VK_V);
-        
-        darkModeMenuItem = new JCheckBoxMenuItem("Dark Mode");
-        darkModeMenuItem.setSelected(AppPreferences.isDarkMode());
-        darkModeMenuItem.addActionListener(e -> toggleDarkMode());
-        viewMenu.add(darkModeMenuItem);
-        
-        timestampMenuItem = new JCheckBoxMenuItem("Show Timestamps");
-        timestampMenuItem.setSelected(AppPreferences.isShowTimestamps());
-        timestampMenuItem.addActionListener(e -> toggleTimestamps());
-        viewMenu.add(timestampMenuItem);
-
-        enhanceSpeechMenuItem = new JCheckBoxMenuItem("Enhance Speech (filter music/noise)");
-        enhanceSpeechMenuItem.setSelected(AppPreferences.isEnhanceSpeech());
-        enhanceSpeechMenuItem.addActionListener(e -> toggleEnhanceSpeech());
-        viewMenu.add(enhanceSpeechMenuItem);
-        
-        viewMenu.addSeparator();
-        
-        JMenuItem increaseFontItem = new JMenuItem("Increase Font Size");
-        increaseFontItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        increaseFontItem.addActionListener(e -> changeFontSize(2));
-        viewMenu.add(increaseFontItem);
-        
-        JMenuItem decreaseFontItem = new JMenuItem("Decrease Font Size");
-        decreaseFontItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_MINUS, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
-        decreaseFontItem.addActionListener(e -> changeFontSize(-2));
-        viewMenu.add(decreaseFontItem);
-        
-        menuBar.add(viewMenu);
-        
-        // Models Menu
-        JMenu modelsMenu = new JMenu("Models");
-        modelsMenu.setMnemonic(KeyEvent.VK_M);
-        
-        JMenuItem manageModelsItem = new JMenuItem("Manage Models...");
-        manageModelsItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_M, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx() | KeyEvent.SHIFT_DOWN_MASK));
-        manageModelsItem.addActionListener(e -> openModelManager());
-        modelsMenu.add(manageModelsItem);
-        
-        JMenuItem switchModelItem = new JMenuItem("Switch Model...");
-        switchModelItem.addActionListener(e -> switchModel());
-        modelsMenu.add(switchModelItem);
-        
-        menuBar.add(modelsMenu);
-
-        return menuBar;
-    }
-
-    private JPanel createDropPanel() {
-        JPanel panel = new JPanel(new BorderLayout(8, 8));
-        panel.setBorder(BorderFactory.createTitledBorder("Select or drag & drop audio or video"));
-        panel.setPreferredSize(new Dimension(200, 100));
-        
-        JLabel dropLabel = new JLabel("<html><center>Drag & drop an audio or video file<br><small>WAV, MP3, M4A, FLAC, OGG, AAC, WMA, OPUS, MP4, MKV, MOV, WEBM, AVI</small></center></html>", SwingConstants.CENTER);
-        panel.add(dropLabel, BorderLayout.CENTER);
-        
-        browseButton = new JButton("Browse Files...");
-        browseButton.addActionListener(e -> browseForFile());
-        JPanel buttonPanel = new JPanel();
-        buttonPanel.add(browseButton);
-        panel.add(buttonPanel, BorderLayout.SOUTH);
-
-        panel.setTransferHandler(new TransferHandler() {
-            @Override
-            public boolean canImport(TransferSupport support) {
-                if (support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                    panel.setBackground(new Color(200, 230, 200));
-                    return true;
-                }
-                return false;
-            }
-
-            @Override
-            @SuppressWarnings("unchecked")
-            public boolean importData(TransferSupport support) {
-                panel.setBackground(null);
-                try {
-                    List<File> files = (List<File>) support.getTransferable()
-                            .getTransferData(DataFlavor.javaFileListFlavor);
-                    if (!files.isEmpty()) {
-                        startTranscription(files.get(0));
-                    }
-                    return true;
-                } catch (Exception e) {
-                    e.printStackTrace();
-                    setStatus("Error: " + e.getMessage());
-                    return false;
-                }
-            }
+        JMenu view = menu("View", KeyEvent.VK_V);
+        JMenu theme = new JMenu("Theme");
+        ButtonGroup themes = new ButtonGroup();
+        for (ThemeSupport.Mode mode : ThemeSupport.Mode.values()) {
+            String label = mode.name().charAt(0) + mode.name().substring(1).toLowerCase(java.util.Locale.ROOT);
+            JRadioButtonMenuItem choice = new JRadioButtonMenuItem(label, AppPreferences.getTheme() == mode);
+            choice.addActionListener(e -> {
+                AppPreferences.setTheme(mode);
+                ThemeSupport.apply(mode);
+            });
+            themes.add(choice);
+            theme.add(choice);
+        }
+        view.add(theme);
+        JCheckBoxMenuItem timestamps = new JCheckBoxMenuItem("Show Timestamps", AppPreferences.isShowTimestamps());
+        timestamps.addActionListener(e -> {
+            AppPreferences.setShowTimestamps(timestamps.isSelected());
+            showTimestamps(timestamps.isSelected());
         });
+        view.add(timestamps);
+        JCheckBoxMenuItem enhance = new JCheckBoxMenuItem("Enhance Speech (filter music/noise)",
+                AppPreferences.isEnhanceSpeech());
+        enhance.addActionListener(e -> {
+            AppPreferences.setEnhanceSpeech(enhance.isSelected());
+            statusBar.setStatus(enhance.isSelected()
+                    ? "Speech enhance on: music/noise filtered on the next file"
+                    : "Speech enhance off");
+        });
+        view.add(enhance);
+        view.addSeparator();
+        view.add(item("Increase Font Size", KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, menu), () -> changeFontSize(2)));
+        view.add(item("Decrease Font Size", KeyStroke.getKeyStroke(KeyEvent.VK_MINUS, menu), () -> changeFontSize(-2)));
+        bar.add(view);
 
-        return panel;
+        JMenu models = menu("Models", KeyEvent.VK_M);
+        models.add(item("Manage Models...", KeyStroke.getKeyStroke(KeyEvent.VK_M, shifted), this::openModelManager));
+        bar.add(models);
+        return bar;
     }
 
-    private void setupKeyboardShortcuts() {
-        JRootPane rootPane = getRootPane();
-        int modifier = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
-        
-        rootPane.registerKeyboardAction(e -> browseForFile(),
-            KeyStroke.getKeyStroke(KeyEvent.VK_O, modifier),
-            JComponent.WHEN_IN_FOCUSED_WINDOW);
-        
-        rootPane.registerKeyboardAction(e -> saveTranscript(),
-            KeyStroke.getKeyStroke(KeyEvent.VK_S, modifier),
-            JComponent.WHEN_IN_FOCUSED_WINDOW);
-        
-        rootPane.registerKeyboardAction(e -> clearTranscript(),
-            KeyStroke.getKeyStroke(KeyEvent.VK_N, modifier),
-            JComponent.WHEN_IN_FOCUSED_WINDOW);
-        
-        rootPane.registerKeyboardAction(e -> copyToClipboard(),
-            KeyStroke.getKeyStroke(KeyEvent.VK_C, modifier | KeyEvent.SHIFT_DOWN_MASK),
-            JComponent.WHEN_IN_FOCUSED_WINDOW);
+    private static JMenu menu(String title, int mnemonic) {
+        JMenu menu = new JMenu(title);
+        menu.setMnemonic(mnemonic);
+        return menu;
     }
+
+    private static JMenuItem item(String title, KeyStroke accelerator, Runnable action) {
+        JMenuItem item = new JMenuItem(title);
+        item.setAccelerator(accelerator);
+        item.addActionListener(e -> action.run());
+        return item;
+    }
+
+    // ---- models
+
+    private void loadStartupModel() {
+        // Re-read the preference: a catalogue rename can move the folder while we start.
+        Supplier<Path> selected = () -> Paths.get(AppPreferences.getSelectedModel());
+        Supplier<Path> bundled = () -> Paths.get(BUNDLED_MODEL).toAbsolutePath();
+        statusBar.setStatus("Loading model...");
+        statusBar.showBusy("Loading");
+        controller.loadModel(List.of(selected, selected, bundled), error -> {
+            statusBar.hideProgress();
+            if (error == null) {
+                modelLoaded();
+                return;
+            }
+            statusBar.setStatus("No speech model loaded");
+            JOptionPane.showMessageDialog(this,
+                    "No speech model could be loaded. Please download one.\n\nOpening Model Manager...",
+                    "Model Required", JOptionPane.WARNING_MESSAGE);
+            openModelManager();
+        });
+    }
+
+    private void switchModel(Path directory) {
+        if (directory.equals(controller.activeModel())) {
+            return;
+        }
+        boolean started = controller.loadModel(List.of(() -> directory), error -> {
+            statusBar.hideProgress();
+            if (error == null) {
+                modelLoaded();
+                return;
+            }
+            refreshModelList();
+            statusBar.setStatus("Error loading model");
+            JOptionPane.showMessageDialog(this, "Failed to load model:\n" + error.getMessage(),
+                    "Error", JOptionPane.ERROR_MESSAGE);
+        });
+        if (!started) {
+            refreshModelList();
+            showBusyMessage();
+            return;
+        }
+        statusBar.setStatus("Loading model: " + directory.getFileName());
+        statusBar.showBusy("Loading");
+    }
+
+    private void modelLoaded() {
+        AppPreferences.setSelectedModel(controller.activeModel().toString());
+        refreshModelList();
+        statusBar.setStatus("Ready – " + controller.activeModel().getFileName());
+    }
+
+    private void refreshModelList() {
+        Path active = controller.activeModel();
+        toolBar.setModels(modelManager.getInstalledModels().stream().map(VoskModel::getName).sorted().toList(),
+                active == null ? null : active.getFileName().toString());
+    }
+
+    private void openModelManager() {
+        ModelManagerDialog dialog = new ModelManagerDialog(this, modelManager);
+        dialog.setVisible(true);
+        refreshModelList();
+        VoskModel selected = dialog.getSelectedModel();
+        if (selected != null) {
+            switchModel(modelManager.getModelsDirectory().resolve(selected.getName()));
+        }
+    }
+
+    // ---- transcription
 
     private void browseForFile() {
-        JFileChooser fileChooser = new JFileChooser(AppPreferences.getLastOpenDir());
-        fileChooser.setDialogTitle("Select Audio or Video File");
-        FileNameExtensionFilter all = new FileNameExtensionFilter(
-                "Audio and video", MediaFormats.allExtensions());
-        FileNameExtensionFilter audio = new FileNameExtensionFilter(
-                "Audio (WAV, MP3, M4A, FLAC, OGG, AAC, WMA, OPUS)", MediaFormats.AUDIO_EXTENSIONS);
-        FileNameExtensionFilter video = new FileNameExtensionFilter(
-                "Video (MP4, MKV, MOV, WEBM, AVI, M4V)", MediaFormats.VIDEO_EXTENSIONS);
-        fileChooser.addChoosableFileFilter(audio);
-        fileChooser.addChoosableFileFilter(video);
-        fileChooser.setFileFilter(all);
-        
-        int result = fileChooser.showOpenDialog(this);
-        if (result == JFileChooser.APPROVE_OPTION) {
-            File selected = fileChooser.getSelectedFile();
-            AppPreferences.setLastOpenDir(selected.getParent());
-            startTranscription(selected);
+        JFileChooser chooser = new JFileChooser(AppPreferences.getLastOpenDir());
+        chooser.setDialogTitle("Select Audio or Video File");
+        var all = new javax.swing.filechooser.FileNameExtensionFilter("Audio and video", MediaFormats.allExtensions());
+        chooser.addChoosableFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Audio", MediaFormats.AUDIO_EXTENSIONS));
+        chooser.addChoosableFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Video", MediaFormats.VIDEO_EXTENSIONS));
+        chooser.setFileFilter(all);
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            AppPreferences.setLastOpenDir(chooser.getSelectedFile().getParent());
+            openFile(chooser.getSelectedFile());
         }
     }
 
-    private void startTranscription(File audioFile) {
-        if (!MediaFormats.isSupported(audioFile.getName())) {
-            JOptionPane.showMessageDialog(this,
-                    "Unsupported file type. Open an audio or video file.",
-                    "Unsupported file",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
+    private void openDropped(List<File> files) {
+        if (files.size() == 1 && files.get(0).isFile()) {
+            openFile(files.get(0));
+        } else if (!files.isEmpty()) {
+            openBatchTranscription();
+            if (batchDialog != null && batchDialog.isDisplayable()) {
+                batchDialog.addPaths(files);
+            }
         }
+    }
 
-        if (!modelReady || transcriber == null) {
-            JOptionPane.showMessageDialog(this,
-                    "Model is still loading. Please wait...",
-                    "Model Loading",
-                    JOptionPane.INFORMATION_MESSAGE);
+    private void openFile(File file) {
+        if (!MediaFormats.isSupported(file.getName())) {
+            JOptionPane.showMessageDialog(this, "Unsupported file type. Open an audio or video file.",
+                    "Unsupported file", JOptionPane.WARNING_MESSAGE);
             return;
         }
-        
-        if (currentWorker != null && !currentWorker.isDone()) {
-            JOptionPane.showMessageDialog(this,
-                "A transcription is already in progress. Please wait or cancel it first.",
-                "Busy",
-                JOptionPane.WARNING_MESSAGE);
+        if (!controller.isIdle() || !controller.hasModel()) {
+            showBusyMessage();
             return;
         }
+        if (!confirmDiscard()) {
+            return;
+        }
+        resetPlayback();
+        transcriptPane.clear();
+        mediaFile = file;
+        mediaInfo = null;
+        AppPreferences.addRecentFile(file.getAbsolutePath());
+        updateRecentFilesMenu();
+        updateDetails();
+        probe(file);
 
-        if (liveDialog != null && liveDialog.isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                "Live transcription is running. Stop it before transcribing a file.",
-                "Busy",
-                JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-
-        if (batchDialog != null && batchDialog.isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                "A batch transcription is running. Stop it before transcribing a file.",
-                "Busy",
-                JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        
-        currentAudioFile = audioFile;
-        AppPreferences.addRecentFile(audioFile.getAbsolutePath());
-        updateRecentFilesMenu(null);
-        
-        clearTranscriptArea();
-        hasUnsavedChanges = false;
-        
-        // Display audio info
-        AudioInfo info = AudioInfo.from(audioFile);
-        audioInfoLabel.setText(String.format("%s | Duration: %s | Est. time: ~%ds",
-            info.toString(),
-            info.getFormattedDuration(),
-            info.getEstimatedTranscriptionSeconds()));
-        
-        setStatus("Processing: " + audioFile.getName());
-        progressBar.setVisible(true);
-        progressBar.setIndeterminate(true);
-        progressBar.setString("Converting audio...");
-        
-        transcriptionStartTime = System.currentTimeMillis();
-        updateButtonStates();
-
-        currentWorker = new SwingWorker<>() {
-            @Override
-            protected Void doInBackground() throws Exception {
-                transcriber.transcribeFile(audioFile, new TranscriptionListener() {
+        long started = System.currentTimeMillis();
+        boolean accepted = controller.transcribeFile(file, AppPreferences.isEnhanceSpeech(), true,
+                new TranscriptionController.FileListener() {
                     @Override
-                    public void onPartial(String partial) {
-                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
-                            return;
+                    public void onPartial(String text) {
+                        statusBar.setStatus(text);
+                    }
+
+                    @Override
+                    public void onProgress(long processedMs, long totalMs) {
+                        if (totalMs > 0) {
+                            statusBar.showProgress((int) Math.min(100, processedMs * 100 / totalMs));
                         }
-                        SwingUtilities.invokeLater(() -> {
-                            progressBar.setIndeterminate(false);
-                            progressBar.setString("Transcribing...");
-                            if (!partial.isEmpty()) {
-                                setStatus("Transcribing: " + partial);
-                            }
-                        });
                     }
 
                     @Override
                     public void onSegment(TranscriptSegment segment) {
-                        // Check if cancellation was requested
-                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
-                            return; // Stop processing
+                        transcriptPane.append(segment, true);
+                    }
+
+                    @Override
+                    public void onFinished(boolean cancelled, Throwable error) {
+                        statusBar.hideProgress();
+                        if (cancelled) {
+                            statusBar.setStatus("Cancelled");
+                        } else if (error != null) {
+                            statusBar.setStatus("Transcription failed");
+                            JOptionPane.showMessageDialog(MainFrame.this,
+                                    "Transcription failed:\n" + error.getMessage(),
+                                    "Error", JOptionPane.ERROR_MESSAGE);
+                        } else {
+                            statusBar.setStatus(String.format("Done in %d seconds",
+                                    (System.currentTimeMillis() - started) / 1000));
                         }
-                        SwingUtilities.invokeLater(() -> {
-                            progressBar.setIndeterminate(false);
-                            progressBar.setString("Transcribing...");
-                        });
-                        publish(segment);
                     }
                 });
-                return null;
-            }
+        if (accepted) {
+            statusBar.setStatus("Processing: " + file.getName());
+            statusBar.showBusy("Converting");
+        }
+    }
 
-            @Override
-            protected void process(List<TranscriptSegment> chunks) {
-                for (TranscriptSegment segment : chunks) {
-                    appendSegment(segment);
+    /** Reads media details once, off the UI thread. */
+    private void probe(File file) {
+        Thread thread = new Thread(() -> {
+            AudioInfo info = AudioInfo.from(file);
+            SwingUtilities.invokeLater(() -> {
+                if (file.equals(mediaFile)) {
+                    mediaInfo = info;
+                    updateDetails();
                 }
-                int progress = Math.min(90, currentSegments.size() * 5);
-                progressBar.setValue(progress);
-            }
-
-            @Override
-            protected void done() {
-                progressBar.setVisible(false);
-                
-                if (isCancelled()) {
-                    setStatus("Cancelled by user");
-                } else {
-                    try {
-                        get();
-                        progressBar.setValue(100);
-                        progressBar.setString("Complete");
-                        long elapsed = System.currentTimeMillis() - transcriptionStartTime;
-                        setStatus(String.format("Done in %d seconds", elapsed / 1000));
-                    } catch (java.util.concurrent.CancellationException e) {
-                        setStatus("Cancelled by user");
-                    } catch (Exception e) {
-                        Throwable cause = e.getCause() != null ? e.getCause() : e;
-                        String errorMsg = cause.getMessage();
-                        
-                        // Don't show error if it was a cancellation
-                        if (cause instanceof InterruptedException) {
-                            setStatus("Cancelled by user");
-                        } else {
-                            setStatus("Error: " + errorMsg);
-                            transcriptArea.setText("Transcription failed:\n" + errorMsg);
-                            currentSegments.clear();
-                            e.printStackTrace();
-                        }
-                    }
-                }
-                
-                currentWorker = null;
-                updateButtonStates();
-            }
-        };
-
-        currentWorker.execute();
+            });
+        }, "MediaProbe");
+        thread.setDaemon(true);
+        thread.start();
     }
 
-    private void copyToClipboard() {
-        String text = transcriptArea.getText();
-        if (text.isEmpty()) {
-            JOptionPane.showMessageDialog(this,
-                "No text to copy",
-                "Info",
-                JOptionPane.INFORMATION_MESSAGE);
-            return;
+    private void stopCurrent() {
+        player.stop();
+        if (controller.activity() == Activity.FILE) {
+            controller.cancelFile();
+            statusBar.setStatus("Stopping...");
         }
-        
-        StringSelection selection = new StringSelection(text);
-        Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
-        clipboard.setContents(selection, null);
-        
-        setStatus("Copied to clipboard");
-    }
-
-    private void saveTranscript() {
-        String text = transcriptArea.getText();
-        if (text.isEmpty()) {
-            JOptionPane.showMessageDialog(this,
-                "No transcript to save",
-                "Info",
-                JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        
-        JFileChooser fileChooser = new JFileChooser(AppPreferences.getLastSaveDir());
-        fileChooser.setDialogTitle("Save Transcript");
-        fileChooser.setSelectedFile(new File(getSuggestedFilename() + ".txt"));
-        fileChooser.setFileFilter(new FileNameExtensionFilter("Text Files (*.txt)", "txt"));
-        
-        int result = fileChooser.showSaveDialog(this);
-        if (result == JFileChooser.APPROVE_OPTION) {
-            File file = fileChooser.getSelectedFile();
-            AppPreferences.setLastSaveDir(file.getParent());
-            
-            try {
-                TranscriptExporter.exportAsText(text, file);
-                hasUnsavedChanges = false;
-                setStatus("Saved: " + file.getName());
-            } catch (Exception e) {
-                JOptionPane.showMessageDialog(this,
-                    "Failed to save file:\n" + e.getMessage(),
-                    "Save Error",
-                    JOptionPane.ERROR_MESSAGE);
-            }
-        }
-    }
-
-    private void exportAs(String format) {
-        String text = transcriptArea.getText();
-        if (text.isEmpty()) {
-            JOptionPane.showMessageDialog(this,
-                "No transcript to export",
-                "Info",
-                JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        
-        String filterDesc = "";
-        String ext = "";
-        switch (format) {
-            case "srt": filterDesc = "SubRip Subtitle (*.srt)"; ext = "srt"; break;
-            case "vtt": filterDesc = "WebVTT (*.vtt)"; ext = "vtt"; break;
-            case "json": filterDesc = "JSON (*.json)"; ext = "json"; break;
-            case "md": filterDesc = "Markdown (*.md)"; ext = "md"; break;
-        }
-        
-        JFileChooser fileChooser = new JFileChooser(AppPreferences.getLastSaveDir());
-        fileChooser.setDialogTitle("Export As " + ext.toUpperCase());
-        fileChooser.setSelectedFile(new File(getSuggestedFilename() + "." + ext));
-        fileChooser.setFileFilter(new FileNameExtensionFilter(filterDesc, ext));
-        
-        int result = fileChooser.showSaveDialog(this);
-        if (result == JFileChooser.APPROVE_OPTION) {
-            File file = fileChooser.getSelectedFile();
-            AppPreferences.setLastSaveDir(file.getParent());
-            
-            try {
-                switch (format) {
-                    case "srt" -> {
-                        if (currentSegments.isEmpty()) {
-                            showNoTimedDataMessage();
-                            return;
-                        }
-                        TranscriptExporter.exportAsSRT(currentSegments, file);
-                    }
-                    case "vtt" -> {
-                        if (currentSegments.isEmpty()) {
-                            showNoTimedDataMessage();
-                            return;
-                        }
-                        TranscriptExporter.exportAsVTT(currentSegments, file);
-                    }
-                    case "json" -> {
-                        if (currentSegments.isEmpty()) {
-                            showNoTimedDataMessage();
-                            return;
-                        }
-                        TranscriptExporter.exportAsJSON(currentSegments, file);
-                    }
-                    case "md" -> TranscriptExporter.exportAsMarkdown(text, file);
-                    default -> TranscriptExporter.exportAsText(text, file);
-                }
-                setStatus("Exported: " + file.getName());
-            } catch (Exception e) {
-                JOptionPane.showMessageDialog(this,
-                    "Failed to export file:\n" + e.getMessage(),
-                    "Export Error",
-                    JOptionPane.ERROR_MESSAGE);
-            }
-        }
-    }
-
-    private void showNoTimedDataMessage() {
-        JOptionPane.showMessageDialog(this,
-            "Timed exports (SRT/VTT/JSON) need a completed transcription with timing data.",
-            "No Timing Data",
-            JOptionPane.INFORMATION_MESSAGE);
-    }
-
-    private void clearTranscript() {
-        if (!transcriptArea.getText().isEmpty() && hasUnsavedChanges) {
-            int result = JOptionPane.showConfirmDialog(this,
-                "You have unsaved changes. Clear anyway?",
-                "Confirm Clear",
-                JOptionPane.YES_NO_OPTION);
-            
-            if (result != JOptionPane.YES_OPTION) {
-                return;
-            }
-        }
-        
-        transcriptArea.setText("");
-        currentSegments.clear();
-        audioInfoLabel.setText("No file selected");
-        currentAudioFile = null;
-        hasUnsavedChanges = false;
-        setStatus("Ready");
-        updateButtonStates();
-    }
-
-    private void toggleDarkMode() {
-        boolean isDark = darkModeMenuItem.isSelected();
-        setDarkMode(isDark);
-        AppPreferences.setDarkMode(isDark);
-    }
-
-    private void setDarkMode(boolean dark) {
-        try {
-            if (dark) {
-                UIManager.setLookAndFeel(new com.formdev.flatlaf.themes.FlatMacDarkLaf());
-            } else {
-                UIManager.setLookAndFeel(new com.formdev.flatlaf.themes.FlatMacLightLaf());
-            }
-            SwingUtilities.updateComponentTreeUI(this);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-    }
-
-    private void toggleTimestamps() {
-        boolean show = timestampMenuItem.isSelected();
-        AppPreferences.setShowTimestamps(show);
-        setStatus(show ? "Timestamps enabled for next transcription" : "Timestamps disabled");
-    }
-
-    private void toggleEnhanceSpeech() {
-        boolean enhance = enhanceSpeechMenuItem.isSelected();
-        AppPreferences.setEnhanceSpeech(enhance);
-        applyEnhanceSpeech();
-        setStatus(enhance
-                ? "Speech enhance on: music/noise filtered on the next file"
-                : "Speech enhance off");
-    }
-
-    private void applyEnhanceSpeech() {
-        if (transcriber != null) {
-            transcriber.setEnhanceSpeech(AppPreferences.isEnhanceSpeech());
-        }
-    }
-
-    private void changeFontSize(int delta) {
-        int currentSize = AppPreferences.getFontSize();
-        int newSize = Math.max(8, Math.min(32, currentSize + delta));
-        AppPreferences.setFontSize(newSize);
-        transcriptArea.setFont(new Font("Monospaced", Font.PLAIN, newSize));
-        StyleConstants.setFontSize(plainStyle, newSize);
-        StyleConstants.setFontSize(lowConfidenceStyle, newSize);
-        reRenderSegments();
-    }
-
-    /** Rebuilds the transcript with the current font and timestamp settings. */
-    private void reRenderSegments() {
-        if (currentWorker != null) {
-            // A transcription is appending live; new segments pick up the style.
-            return;
-        }
-        boolean dirty = hasUnsavedChanges;
-        List<TranscriptSegment> segments = new ArrayList<>(currentSegments);
-        transcriptArea.setText("");
-        currentSegments.clear();
-        segments.forEach(this::appendSegment);
-        hasUnsavedChanges = dirty;
-    }
-
-    private void updateStats() {
-        String text = transcriptArea.getText();
-        int chars = text.length();
-        int words = text.trim().isEmpty() ? 0 : text.trim().split("\\s+").length;
-        
-        String stats = String.format("Words: %d | Characters: %d", words, chars);
-        
-        if (currentAudioFile != null) {
-            AudioInfo info = AudioInfo.from(currentAudioFile);
-            long duration = info.getDurationSeconds();
-            if (duration > 0 && words > 0) {
-                double wpm = (words / (duration / 60.0));
-                stats += String.format(" | WPM: %.1f", wpm);
-            }
-        }
-        
-        statsLabel.setText(stats);
-    }
-
-    private void updateButtonStates() {
-        boolean hasText = !transcriptArea.getText().isEmpty();
-        
-        copyButton.setEnabled(hasText);
-        saveButton.setEnabled(hasText);
-        clearButton.setEnabled(hasText);
-        
-        // Disable browse button while model is loading or transcribing
-        if (browseButton != null) {
-            browseButton.setEnabled(modelReady && currentWorker == null);
-        }
-    }
-
-    private void updateRecentFilesMenu(JMenu recentMenu) {
-        if (recentMenu == null) {
-            // Find and update existing menu
-            JMenuBar menuBar = getJMenuBar();
-            if (menuBar != null) {
-                JMenu fileMenu = menuBar.getMenu(0);
-                for (int i = 0; i < fileMenu.getItemCount(); i++) {
-                    if (fileMenu.getItem(i) instanceof JMenu) {
-                        JMenu menu = (JMenu) fileMenu.getItem(i);
-                        if (menu.getText().equals("Recent Files")) {
-                            recentMenu = menu;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        
-        if (recentMenu != null) {
-            recentMenu.removeAll();
-            List<String> recent = AppPreferences.getRecentFiles();
-            
-            if (recent.isEmpty()) {
-                JMenuItem emptyItem = new JMenuItem("(No recent files)");
-                emptyItem.setEnabled(false);
-                recentMenu.add(emptyItem);
-            } else {
-                for (String path : recent) {
-                    File f = new File(path);
-                    JMenuItem item = new JMenuItem(f.getName());
-                    item.setToolTipText(path);
-                    item.addActionListener(e -> startTranscription(f));
-                    recentMenu.add(item);
-                }
-            }
-        }
-    }
-
-    private void handleExit() {
-        if (hasUnsavedChanges) {
-            int result = JOptionPane.showConfirmDialog(this,
-                "You have unsaved changes. Exit anyway?",
-                "Confirm Exit",
-                JOptionPane.YES_NO_OPTION);
-            
-            if (result != JOptionPane.YES_OPTION) {
-                return;
-            }
-        }
-        
-        dispose();
-        System.exit(0);
-    }
-
-    private String getSuggestedFilename() {
-        if (currentAudioFile != null) {
-            String name = currentAudioFile.getName();
-            int dot = name.lastIndexOf('.');
-            return dot > 0 ? name.substring(0, dot) + "_transcript" : name + "_transcript";
-        }
-        return "transcript";
-    }
-
-    private String formatTimestamp(long ms) {
-        long hours = ms / 3600000;
-        long minutes = (ms % 3600000) / 60000;
-        long seconds = (ms % 60000) / 1000;
-        
-        if (hours > 0) {
-            return String.format("%02d:%02d:%02d", hours, minutes, seconds);
-        } else {
-            return String.format("%02d:%02d", minutes, seconds);
-        }
-    }
-
-    private void setStatus(String text) {
-        statusLabel.setText(text);
-    }
-    
-    private void openModelManager() {
-        ModelManagerDialog dialog = new ModelManagerDialog(this, modelManager);
-        dialog.setVisible(true);
-        
-        VoskModel selectedModel = dialog.getSelectedModel();
-        if (selectedModel != null) {
-            switchToModel(selectedModel);
-        }
+        updateActions();
     }
 
     private void openLiveTranscription() {
-        if (!modelReady || transcriber == null || transcriber.getModel() == null) {
-            JOptionPane.showMessageDialog(this,
-                    "The speech model is still loading. Please wait...",
-                    "Model Loading",
-                    JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        if (currentWorker != null && !currentWorker.isDone()) {
-            JOptionPane.showMessageDialog(this,
-                    "A transcription is already in progress. Please wait or cancel it first.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        if (batchDialog != null && batchDialog.isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                    "A batch transcription is running. Stop it before going live.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
-        }
         if (liveDialog != null && liveDialog.isDisplayable()) {
-            // Reuse the open window; replacing the reference would leave an
-            // untracked dialog that can still start inserting segments.
             liveDialog.toFront();
             return;
         }
-        liveDialog = new LiveTranscriptionDialog(this, transcriber.getModel(),
-                this::transcriptEndMs,
-                () -> (currentWorker != null && !currentWorker.isDone())
-                        || (batchDialog != null && batchDialog.isRunning()),
-                segment -> appendSegment(segment));
+        player.stop();
+        liveDialog = new LiveTranscriptionDialog(this, controller, transcript::endMs,
+                segment -> transcriptPane.append(segment, false));
         liveDialog.setVisible(true);
     }
 
-    /** End of the transcript so far, used to keep live-session timings in order. */
-    private long transcriptEndMs() {
-        return currentSegments.isEmpty()
-                ? 0
-                : currentSegments.get(currentSegments.size() - 1).endTimeMs;
-    }
-
     private void openBatchTranscription() {
-        if (!modelReady || transcriber == null) {
-            JOptionPane.showMessageDialog(this,
-                    "The speech model is still loading. Please wait...",
-                    "Model Loading",
-                    JOptionPane.INFORMATION_MESSAGE);
-            return;
+        if (batchDialog == null || !batchDialog.isDisplayable()) {
+            batchDialog = new BatchTranscriptionDialog(this, controller, AppPreferences::isEnhanceSpeech);
+            batchDialog.setVisible(true);
         }
-        if (currentWorker != null && !currentWorker.isDone()) {
-            JOptionPane.showMessageDialog(this,
-                    "A transcription is already in progress. Please wait or cancel it first.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        if (liveDialog != null && liveDialog.isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                    "Live transcription is running. Stop it before starting a batch.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        if (batchDialog != null && batchDialog.isDisplayable()) {
-            batchDialog.toFront();
-            return;
-        }
-        batchDialog = new BatchTranscriptionDialog(this, transcriber,
-                () -> (currentWorker != null && !currentWorker.isDone())
-                        || (liveDialog != null && liveDialog.isRunning()));
-        batchDialog.setVisible(true);
+        batchDialog.toFront();
     }
-    
-    private void switchModel() {
-        List<VoskModel> installedModels = modelManager.getInstalledModels();
-        
-        if (installedModels.isEmpty()) {
-            JOptionPane.showMessageDialog(this,
-                    "No models installed. Please download models first.",
-                    "No Models",
-                    JOptionPane.WARNING_MESSAGE);
-            openModelManager();
-            return;
-        }
-        
-        VoskModel[] modelArray = installedModels.toArray(new VoskModel[0]);
-        VoskModel selected = (VoskModel) JOptionPane.showInputDialog(
-                this,
-                "Select a model to use:",
-                "Switch Model",
-                JOptionPane.PLAIN_MESSAGE,
-                null,
-                modelArray,
-                modelArray[0]
-        );
-        
-        if (selected != null) {
-            switchToModel(selected);
-        }
+
+    private void showBusyMessage() {
+        String message = switch (controller.activity()) {
+            case LOADING_MODEL -> "The speech model is still loading. Please wait...";
+            case FILE -> "A transcription is in progress. Wait for it or press Stop.";
+            case LIVE -> "Live transcription is running. Stop it first.";
+            case BATCH -> "A batch transcription is running. Stop it first.";
+            case IDLE -> "No speech model is loaded. Download or choose one first.";
+        };
+        JOptionPane.showMessageDialog(this, message, "Busy", JOptionPane.INFORMATION_MESSAGE);
     }
-    
-    private void switchToModel(VoskModel model) {
-        if (liveDialog != null && liveDialog.isDisplayable()) {
-            if (liveDialog.isRunning()) {
-                JOptionPane.showMessageDialog(this,
-                        "Live transcription is running. Stop it before switching models.",
-                        "Busy",
-                        JOptionPane.WARNING_MESSAGE);
-                return;
-            }
-            // The window holds the current Model; close it before that model is replaced.
-            liveDialog.dispose();
-            liveDialog = null;
-        }
-        if (batchDialog != null && batchDialog.isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                    "A batch transcription is running. Stop it before switching models.",
-                    "Busy",
-                    JOptionPane.WARNING_MESSAGE);
+
+    // ---- playback
+
+    private void playFrom(int offset) {
+        int row = transcriptPane.rowAt(offset);
+        if (row < 0 || mediaFile == null || !transcript.isPlayable(row)) {
+            statusBar.setStatus("No audio is available for this line");
             return;
         }
-        String modelPath = modelManager.getModelsDirectory()
-                .resolve(model.getName())
-                .toString();
-        
-        // If transcriber is null (still loading or not yet created), load asynchronously
-        if (transcriber == null) {
-            // Cancel any existing loading thread
-            if (modelLoadingThread != null && modelLoadingThread.isAlive()) {
-                modelLoadingThread.interrupt();
-            }
-            
-            setStatus("Loading model: " + model.getName());
-            progressBar.setVisible(true);
-            progressBar.setIndeterminate(true);
-            progressBar.setString("Loading model...");
-            modelReady = false;
-            updateButtonStates();
-            
-            modelLoadingThread = new Thread(() -> {
-                try {
-                    this.transcriber = new VoskTranscriber(modelPath);
-                    applyEnhanceSpeech();
-                    AppPreferences.setSelectedModel(modelPath);
-                    
-                    SwingUtilities.invokeLater(() -> {
-                        modelReady = true;
-                        setStatus("Ready");
-                        progressBar.setVisible(false);
-                        updateButtonStates();
-                        
-                        JOptionPane.showMessageDialog(MainFrame.this,
-                                "Model loaded: " + model.getName(),
-                                "Model Ready",
-                                JOptionPane.INFORMATION_MESSAGE);
-                    });
-                } catch (Exception e) {
-                    SwingUtilities.invokeLater(() -> {
-                        setStatus("Error loading model");
-                        progressBar.setVisible(false);
-                        JOptionPane.showMessageDialog(MainFrame.this,
-                                "Failed to load model:\n" + e.getMessage(),
-                                "Error",
-                                JOptionPane.ERROR_MESSAGE);
-                    });
-                    e.printStackTrace();
-                }
-            }, "ModelLoadingThread");
-            modelLoadingThread.setDaemon(true);
-            modelLoadingThread.start();
-        } else {
-            // Transcriber exists, switch model synchronously (fast operation)
+        long fromMs = transcriptPane.timeAt(offset);
+        if (playbackWav != null) {
+            startPlayback(fromMs);
+            return;
+        }
+        if (preparingPlayback) {
+            return;
+        }
+        preparingPlayback = true;
+        statusBar.setStatus("Preparing audio...");
+        File source = mediaFile;
+        Thread thread = new Thread(() -> {
+            File wav = null;
+            String failure = null;
             try {
-                setStatus("Switching to model: " + model.getName());
-                progressBar.setVisible(true);
-                progressBar.setIndeterminate(true);
-                progressBar.setString("Switching model...");
-                
-                org.vosk.Model voskModel = modelManager.loadModel(model.getName());
-                transcriber.switchModel(voskModel);
-                AppPreferences.setSelectedModel(modelPath);
-                
-                setStatus("Ready");
-                progressBar.setVisible(false);
-                
-                JOptionPane.showMessageDialog(this,
-                        "Switched to model: " + model.getName(),
-                        "Model Switched",
-                        JOptionPane.INFORMATION_MESSAGE);
-                
+                wav = MediaConverter.isRecognizerWav(source) ? source : MediaConverter.toPcmWav(source, false);
             } catch (IOException e) {
-                setStatus("Error switching model");
-                progressBar.setVisible(false);
-                JOptionPane.showMessageDialog(this,
-                        "Failed to load model:\n" + e.getMessage(),
-                        "Error",
-                        JOptionPane.ERROR_MESSAGE);
+                failure = e.getMessage();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
+            File ready = wav;
+            String error = failure;
+            SwingUtilities.invokeLater(() -> {
+                if (!source.equals(mediaFile)) {
+                    delete(ready, source);
+                    return;
+                }
+                preparingPlayback = false;
+                if (ready == null) {
+                    statusBar.setStatus("Cannot play audio: " + error);
+                    return;
+                }
+                playbackWav = ready;
+                startPlayback(fromMs);
+            });
+        }, "PlaybackPrepare");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void startPlayback(long fromMs) {
+        player.play(playbackWav, fromMs, error -> SwingUtilities.invokeLater(
+                () -> statusBar.setStatus("Cannot play audio: " + error.getMessage())));
+        statusBar.setStatus("Playing from " + Transcript.formatTimestamp(fromMs));
+        playbackWatch.start();
+        updateActions();
+    }
+
+    private void resetPlayback() {
+        player.stop();
+        delete(playbackWav, mediaFile);
+        playbackWav = null;
+        preparingPlayback = false;
+    }
+
+    private static void delete(File temporary, File source) {
+        if (temporary != null && !temporary.equals(source) && !temporary.delete()) {
+            temporary.deleteOnExit();
         }
     }
 
-    private void styleButton(JButton button, Color color) {
-        button.setBackground(color);
-        button.setForeground(Color.WHITE);
-        button.setOpaque(true);
-        button.setBorderPainted(false);
-        button.setFocusPainted(false);
-        button.setFont(button.getFont().deriveFont(Font.BOLD));
-        button.setMargin(new java.awt.Insets(6, 12, 6, 12));
-        
-        // Add hover effect
-        button.addMouseListener(new java.awt.event.MouseAdapter() {
-            private Color originalColor = color;
-            
-            @Override
-            public void mouseEntered(java.awt.event.MouseEvent e) {
-                button.setBackground(darken(originalColor, 0.2));
-            }
-            
-            @Override
-            public void mouseExited(java.awt.event.MouseEvent e) {
-                button.setBackground(originalColor);
-            }
-        });
+    // ---- transcript actions
+
+    private void copyToClipboard() {
+        if (transcript.isEmpty()) {
+            return;
+        }
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(
+                new StringSelection(transcript.plainText(AppPreferences.isShowTimestamps())), null);
+        statusBar.setStatus("Copied to clipboard");
     }
 
-    private Color darken(Color color, double factor) {
-        return new Color(
-            Math.max(0, (int) (color.getRed() * (1 - factor))),
-            Math.max(0, (int) (color.getGreen() * (1 - factor))),
-            Math.max(0, (int) (color.getBlue() * (1 - factor)))
-        );
+    /** @return true if the transcript was written */
+    private boolean save(String format) {
+        if (transcript.segments().isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No transcript to save", "Info", JOptionPane.INFORMATION_MESSAGE);
+            return false;
+        }
+        String description = switch (format) {
+            case "srt" -> "SubRip Subtitle (*.srt)";
+            case "vtt" -> "WebVTT (*.vtt)";
+            case "json" -> "JSON (*.json)";
+            case "md" -> "Markdown (*.md)";
+            default -> "Text Files (*.txt)";
+        };
+        File file = SaveDialogs.choose(this, "Save Transcript", suggestedName(), description, format);
+        if (file == null) {
+            return false;
+        }
+        try {
+            String text = transcript.plainText(AppPreferences.isShowTimestamps());
+            switch (format) {
+                case "srt" -> TranscriptExporter.exportAsSRT(transcript.segments(), file);
+                case "vtt" -> TranscriptExporter.exportAsVTT(transcript.segments(), file);
+                case "json" -> TranscriptExporter.exportAsJSON(transcript.segments(), file);
+                case "md" -> TranscriptExporter.exportAsMarkdown(text, file);
+                default -> TranscriptExporter.exportAsText(text, file);
+            }
+            transcript.markSaved();
+            statusBar.setStatus("Saved: " + file.getName());
+            return true;
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(this, "Failed to save file:\n" + e.getMessage(),
+                    "Save Error", JOptionPane.ERROR_MESSAGE);
+            return false;
+        }
+    }
+
+    /** Offers to save unsaved work. @return false if the caller should not discard it */
+    private boolean confirmDiscard() {
+        if (!transcript.hasUnsavedChanges()) {
+            return true;
+        }
+        Object[] options = {"Save", "Discard", "Cancel"};
+        int choice = JOptionPane.showOptionDialog(this, "The transcript has unsaved changes.",
+                "Unsaved Changes", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE,
+                null, options, options[0]);
+        return choice == 0 ? save("txt") : choice == 1;
+    }
+
+    private void clearTranscript() {
+        if (controller.activity() == Activity.FILE || !confirmDiscard()) {
+            return;
+        }
+        resetPlayback();
+        transcriptPane.clear();
+        mediaFile = null;
+        mediaInfo = null;
+        updateDetails();
+        statusBar.setStatus("Ready");
+    }
+
+    private void handleExit() {
+        if (confirmDiscard()) {
+            resetPlayback();
+            dispose();
+            System.exit(0);
+        }
+    }
+
+    private String suggestedName() {
+        if (mediaFile == null) {
+            return "transcript";
+        }
+        String name = mediaFile.getName();
+        int dot = name.lastIndexOf('.');
+        return (dot > 0 ? name.substring(0, dot) : name) + "_transcript";
+    }
+
+    // ---- view state
+
+    private void showTimestamps(boolean show) {
+        scrollPane.setRowHeaderView(show ? gutter : null);
+        scrollPane.revalidate();
+        scrollPane.repaint();
+    }
+
+    private void changeFontSize(int delta) {
+        int size = Math.max(8, Math.min(32, AppPreferences.getFontSize() + delta));
+        AppPreferences.setFontSize(size);
+        setFontSize(size);
+    }
+
+    private void setFontSize(int size) {
+        transcriptPane.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, size));
+        Font base = UIManager.getFont("defaultFont");
+        if (base != null) {
+            transcriptPane.setFont(base.deriveFont((float) size));
+        }
+        gutter.revalidate();
+        gutter.repaint();
+    }
+
+    private void updateDetails() {
+        StringBuilder details = new StringBuilder();
+        if (mediaInfo != null) {
+            details.append(String.format("%s · %s · %s    ", mediaInfo.getFormat(),
+                    mediaInfo.getFormattedDuration(), mediaInfo.getFormattedSize()));
+        }
+        details.append(transcript.wordCount()).append(" words · ")
+                .append(transcript.characterCount()).append(" characters");
+        // Over the audio transcribed so far, so it is right mid-run and after Stop.
+        if (transcript.endMs() > 0 && transcript.wordCount() > 0) {
+            details.append(String.format(" · %.0f wpm", transcript.wordCount() / (transcript.endMs() / 60_000.0)));
+        }
+        statusBar.setDetails(details.toString());
+    }
+
+    private void updateActions() {
+        boolean playing = player.isPlaying();
+        if (!playing) {
+            playbackWatch.stop();
+        }
+        boolean hasText = !transcript.isEmpty();
+        toolBar.open.setEnabled(controller.isIdle() && controller.hasModel());
+        toolBar.stop.setEnabled(playing || controller.activity() == Activity.FILE);
+        toolBar.play.setEnabled(hasText && mediaFile != null);
+        toolBar.copy.setEnabled(hasText);
+        toolBar.save.setEnabled(hasText);
+        toolBar.clear.setEnabled(hasText && controller.activity() != Activity.FILE);
+        toolBar.setModelSelectionEnabled(controller.isIdle());
+    }
+
+    private void updateRecentFilesMenu() {
+        recentMenu.removeAll();
+        List<String> recent = AppPreferences.getRecentFiles();
+        if (recent.isEmpty()) {
+            JMenuItem empty = new JMenuItem("(No recent files)");
+            empty.setEnabled(false);
+            recentMenu.add(empty);
+        }
+        for (String path : recent) {
+            File file = new File(path);
+            JMenuItem item = item(file.getName(), null, () -> openFile(file));
+            item.setToolTipText(path);
+            recentMenu.add(item);
+        }
     }
 }

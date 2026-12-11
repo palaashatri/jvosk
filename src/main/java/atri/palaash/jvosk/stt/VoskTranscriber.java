@@ -1,7 +1,6 @@
 package atri.palaash.jvosk.stt;
 
 import atri.palaash.jvosk.util.MediaConverter;
-import atri.palaash.jvosk.util.MediaFormats;
 import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
 import atri.palaash.jvosk.util.TranscriptWord;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -20,6 +19,12 @@ public class VoskTranscriber {
 
     /** Receives recognized text as it becomes available. */
     public interface TranscriptionListener {
+        /** Return false to skip producing partial results altogether. */
+        default boolean wantsPartials() { return true; }
+
+        /** How much of a file's audio has been recognized so far. */
+        default void onProgress(long processedMs, long totalMs) {}
+
         /** Best-effort text for audio heard so far; may be revised by later results. */
         default void onPartial(String text) {}
 
@@ -114,7 +119,7 @@ public class VoskTranscriber {
         
         try {
             File fileToTranscribe = audioFile;
-            boolean convert = MediaFormats.needsConversion(audioFile.getName()) || enhanceSpeech;
+            boolean convert = enhanceSpeech || !MediaConverter.isRecognizerWav(audioFile);
             if (convert) {
                 System.out.println("Converting " + audioFile.getName() + " to WAV format"
                         + (enhanceSpeech ? " (speech enhance)" : "") + "...");
@@ -140,67 +145,44 @@ public class VoskTranscriber {
         }
     }
     
+    /** Reads a WAV already in the recognizer's format (16 kHz mono 16-bit PCM). */
     private void transcribeWav(File wavFile, TranscriptionListener listener) throws Exception {
-        AudioInputStream ais = null;
-        AudioInputStream convertedStream = null;
-        
-        try {
-            ais = AudioSystem.getAudioInputStream(wavFile);
-            AudioFormat sourceFormat = ais.getFormat();
-            
-            AudioFormat targetFormat = new AudioFormat(
-                    AudioFormat.Encoding.PCM_SIGNED,
-                    16000,
-                    16,
-                    1,
-                    2,
-                    16000,
-                    false
-            );
+        try (AudioInputStream audio = AudioSystem.getAudioInputStream(wavFile);
+             Recognizer recognizer = new Recognizer(model, 16000)) {
+            recognizer.setWords(true);
+            long totalMs = Math.max(0, audio.getFrameLength()) / 16;
+            long processedBytes = 0;
+            long reportedMs = 0;
+            boolean partials = listener.wantsPartials();
+            byte[] buffer = new byte[4096];
+            int bytesRead;
 
-            // Convert if needed
-            if (!sourceFormat.matches(targetFormat)) {
-                convertedStream = AudioSystem.getAudioInputStream(targetFormat, ais);
-            } else {
-                convertedStream = ais;
-            }
-
-            try (Recognizer recognizer = new Recognizer(model, 16000)) {
-                recognizer.setWords(true);
-                byte[] buffer = new byte[4096];
-                int bytesRead;
-
-                while ((bytesRead = convertedStream.read(buffer)) >= 0) {
-                // Check for thread interruption (cancellation)
+            while ((bytesRead = audio.read(buffer)) >= 0) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new InterruptedException("Transcription cancelled by user");
                 }
-                
-                    if (recognizer.acceptWaveForm(buffer, bytesRead)) {
-                        TranscriptSegment segment = parseResult(recognizer.getResult());
-                        if (segment != null && !segment.text.isEmpty()) {
-                            listener.onSegment(segment);
-                        }
-                    } else {
-                        String partial = parsePartial(recognizer.getPartialResult());
-                        if (!partial.isEmpty()) {
-                            listener.onPartial(partial);
-                        }
+                if (recognizer.acceptWaveForm(buffer, bytesRead)) {
+                    TranscriptSegment segment = parseResult(recognizer.getResult());
+                    if (segment != null && !segment.text.isEmpty()) {
+                        listener.onSegment(segment);
+                    }
+                } else if (partials) {
+                    String partial = parsePartial(recognizer.getPartialResult());
+                    if (!partial.isEmpty()) {
+                        listener.onPartial(partial);
                     }
                 }
-
-                TranscriptSegment finalSegment = parseResult(recognizer.getFinalResult());
-                if (finalSegment != null && !finalSegment.text.isEmpty()) {
-                    listener.onSegment(finalSegment);
+                processedBytes += bytesRead;
+                long processedMs = processedBytes / 32;
+                if (processedMs - reportedMs >= 500 || processedMs >= totalMs) {
+                    reportedMs = processedMs;
+                    listener.onProgress(processedMs, totalMs);
                 }
             }
 
-        } finally {
-            if (convertedStream != null && convertedStream != ais) {
-                try { convertedStream.close(); } catch (IOException ignored) {}
-            }
-            if (ais != null) {
-                try { ais.close(); } catch (IOException ignored) {}
+            TranscriptSegment finalSegment = parseResult(recognizer.getFinalResult());
+            if (finalSegment != null && !finalSegment.text.isEmpty()) {
+                listener.onSegment(finalSegment);
             }
         }
     }

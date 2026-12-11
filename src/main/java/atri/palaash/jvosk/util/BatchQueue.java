@@ -173,6 +173,10 @@ public class BatchQueue {
      * their paths and their names stay reserved.
      */
     public synchronized void retarget(File directory) {
+        retarget(directory, null);
+    }
+
+    private void retarget(File directory, String newExtension) {
         Objects.requireNonNull(directory, "directory");
         Set<String> taken = new LinkedHashSet<>();
         for (Entry entry : entries) {
@@ -184,13 +188,19 @@ public class BatchQueue {
             if (entry.status != Status.QUEUED) {
                 continue;
             }
-            String extension = extensionOf(entry.output.getName());
+            String extension = newExtension != null ? newExtension : extensionOf(entry.output.getName());
             File output = outputFor(entry.input, directory, extension, taken);
             taken.add(output.getName());
             entry.output = output;
         }
         outputNames.clear();
         outputNames.addAll(taken);
+    }
+
+    /** Renames the outputs of queued entries after the format changes. */
+    public synchronized void changeExtension(String extension, File directory) {
+        Objects.requireNonNull(extension, "extension");
+        retarget(directory, extension);
     }
 
     public synchronized int count(Status status) {
