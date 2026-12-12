@@ -57,6 +57,7 @@ public class ModelManager {
     private final Path modelsDirectory;
     private final ModelRegistry registry;
     private final Map<String, Model> loadedModels;
+    private volatile java.util.function.Predicate<Path> inUse = path -> false;
     private final Map<String, VoskModel> installedModels;
 
     public ModelManager(String modelsPath) {
@@ -610,11 +611,20 @@ public class ModelManager {
         }
     }
 
+    /** Lets the application veto deleting a model it has loaded. */
+    public void setInUseCheck(java.util.function.Predicate<Path> check) {
+        this.inUse = check;
+    }
+
     /**
      * Delete an installed model.
      */
     public void deleteModel(String modelName) throws IOException {
         String safeName = requireSafeModelName(modelName);
+
+        if (inUse.test(modelsDirectory.resolve(safeName))) {
+            throw new IOException(safeName + " is in use. Switch to another model before deleting it.");
+        }
 
         // Unload if loaded
         unloadModel(safeName);

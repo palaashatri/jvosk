@@ -86,12 +86,20 @@ public class BatchQueue {
         if (directory == null || !directory.isDirectory()) {
             return files;
         }
-        collect(directory, nameFilter, files);
+        collect(directory, nameFilter, files, new java.util.HashSet<>());
         return files;
     }
 
     private static void collect(File directory, java.util.function.Predicate<String> nameFilter,
-                                List<File> files) {
+                                List<File> files, Set<java.nio.file.Path> visited) {
+        try {
+            // Symlinks can loop back; descend into each real directory once.
+            if (!visited.add(directory.toPath().toRealPath())) {
+                return;
+            }
+        } catch (java.io.IOException e) {
+            return;
+        }
         File[] children = directory.listFiles();
         if (children == null) {
             return;
@@ -99,7 +107,7 @@ public class BatchQueue {
         java.util.Arrays.sort(children, java.util.Comparator.comparing(File::getName));
         for (File child : children) {
             if (child.isDirectory()) {
-                collect(child, nameFilter, files);
+                collect(child, nameFilter, files, visited);
             } else if (nameFilter.test(child.getName())) {
                 files.add(child);
             }
@@ -173,6 +181,10 @@ public class BatchQueue {
      * their paths and their names stay reserved.
      */
     public synchronized void retarget(File directory) {
+        retarget(directory, null);
+    }
+
+    private void retarget(File directory, String newExtension) {
         Objects.requireNonNull(directory, "directory");
         Set<String> taken = new LinkedHashSet<>();
         for (Entry entry : entries) {
@@ -184,13 +196,19 @@ public class BatchQueue {
             if (entry.status != Status.QUEUED) {
                 continue;
             }
-            String extension = extensionOf(entry.output.getName());
+            String extension = newExtension != null ? newExtension : extensionOf(entry.output.getName());
             File output = outputFor(entry.input, directory, extension, taken);
             taken.add(output.getName());
             entry.output = output;
         }
         outputNames.clear();
         outputNames.addAll(taken);
+    }
+
+    /** Renames the outputs of queued entries after the format changes. */
+    public synchronized void changeExtension(String extension, File directory) {
+        Objects.requireNonNull(extension, "extension");
+        retarget(directory, extension);
     }
 
     public synchronized int count(Status status) {

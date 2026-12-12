@@ -39,8 +39,11 @@ Models are stored in `~/.jvosk/models/<model-name>/`.
 | `models/` | `ModelRegistry` (JSON catalogue + offline snapshot), `ModelManager` (metadata, resume/queue, verified staged install/delete/scan/legacy migration), `DownloadManager`, `DownloadQueue`, `VoskModel` |
 | `stt/VoskTranscriber.java` | Audio/video → 16 kHz mono PCM via JAVE, optional speech-band enhance, Vosk recognition, timestamps |
 | `stt/StreamingTranscriber.java` | Live recognition over a 16 kHz PCM stream (microphone or WAV), partial hypotheses |
-| `ui/` | `MainFrame` (drop zone, transcription, export, shortcuts), `ModelManagerDialog`, `ModelTableModel`, `ModelDownloadActions`, `LiveTranscriptionDialog`, `BatchTranscriptionDialog` |
-| `util/` | Preferences, audio info, network checks, `TranscriptExporter`, `TranscriptWord`, `BatchQueue`, `ModelMigration`, `MediaFormats`, `MediaConverter` |
+| `controller/` | `TranscriptionController` (model ownership, one activity at a time, cancel), `BatchRunner` (parallel batch), `ModelHandle` |
+| `transcript/` | `Transcript` (segments and edits), `WordAligner` (keeps word timings across edits) |
+| `audio/` | `AudioPlayer`, `Microphones` (device list, level) |
+| `ui/` | `MainFrame` (wiring, export, shortcuts), `MainToolBar`, `TranscriptPane`, `TimestampGutter`, `StatusBar`, `ModelManagerDialog`, `ModelTableModel`, `ModelDownloadActions`, `LiveTranscriptionDialog`, `BatchTranscriptionDialog` |
+| `util/` | Preferences, theme, audio info, network checks, `TranscriptExporter`, `TranscriptWord`, `BatchQueue`, `ModelMigration`, `MediaFormats`, `MediaConverter` |
 
 Catalogue snapshot: `src/main/resources/atri/palaash/jvosk/models/model-list.json`.
 Tests: `src/test/java/...`; golden exports in `src/test/resources/golden/`.

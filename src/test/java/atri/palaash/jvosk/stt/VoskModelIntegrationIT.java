@@ -137,6 +137,62 @@ class VoskModelIntegrationIT {
                 "Streaming segments should carry word timings");
     }
 
+    @Test
+    void reportsProgressAndSkipsUnwantedPartials() throws Exception {
+        List<Long> processed = new ArrayList<>();
+        long[] total = new long[1];
+        new VoskTranscriber(loadedModel).transcribeFile(sampleWav(), new TranscriptionListener() {
+            @Override
+            public boolean wantsPartials() {
+                return false;
+            }
+
+            @Override
+            public void onPartial(String text) {
+                throw new AssertionError("partials were not requested");
+            }
+
+            @Override
+            public void onProgress(long processedMs, long totalMs) {
+                processed.add(processedMs);
+                total[0] = totalMs;
+            }
+        });
+        assertTrue(processed.size() > 2);
+        assertTrue(total[0] > 0);
+        assertTrue(processed.get(processed.size() - 1) >= total[0]);
+    }
+
+    @Test
+    void transcribesAMuLawPhoneStyleWav() throws Exception {
+        File phone = tempDir.resolve("phone.wav").toFile();
+        Process ffmpeg = new ProcessBuilder(new ws.schild.jave.process.ffmpeg.DefaultFFMPEGLocator()
+                .getExecutablePath(), "-y", "-i", sampleWav().getPath(),
+                "-ar", "8000", "-ac", "1", "-c:a", "pcm_mulaw", phone.getPath())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        assertTrue(ffmpeg.waitFor() == 0);
+        List<TranscriptSegment> segments = new ArrayList<>();
+        new VoskTranscriber(loadedModel).transcribeFile(phone, new TranscriptionListener() {
+            @Override
+            public void onSegment(TranscriptSegment segment) {
+                segments.add(segment);
+            }
+        });
+        assertFalse(segments.isEmpty());
+    }
+
+    @Test
+    void refusesToDeleteAModelThatIsInUse() {
+        manager.setInUseCheck(path -> path.getFileName().toString().equals(MODEL_NAME));
+        try {
+            org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    () -> manager.deleteModel(MODEL_NAME));
+            assertTrue(java.nio.file.Files.isDirectory(tempDir.resolve("models").resolve(MODEL_NAME)));
+        } finally {
+            manager.setInUseCheck(path -> false);
+        }
+    }
+
     private static File sampleWav() throws URISyntaxException {
         var sampleUrl = VoskModelIntegrationIT.class.getResource("/vosk-test.wav");
         assertNotNull(sampleUrl, "Missing attributed Vosk sample WAV");

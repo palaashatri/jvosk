@@ -1,5 +1,6 @@
 package atri.palaash.jvosk.stt;
 
+import atri.palaash.jvosk.audio.Microphones;
 import atri.palaash.jvosk.stt.VoskTranscriber.TranscriptionListener;
 import atri.palaash.jvosk.util.TranscriptExporter.TranscriptSegment;
 import org.vosk.Model;
@@ -9,6 +10,7 @@ import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
 import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.Mixer;
 import javax.sound.sampled.TargetDataLine;
 import java.io.IOException;
 import java.io.InputStream;
@@ -71,16 +73,18 @@ public class StreamingTranscriber {
         }
     }
 
-    /** Opens the default microphone as a 16 kHz mono PCM stream. */
-    public static MicrophoneStream openMicrophone() throws LineUnavailableException {
-        AudioFormat format = new AudioFormat(16000, 16, 1, true, false);
+    /** Opens a microphone as a 16 kHz mono PCM stream; null means the system default. */
+    public static MicrophoneStream openMicrophone(Mixer.Info device) throws LineUnavailableException {
+        AudioFormat format = Microphones.format();
         DataLine.Info info = new DataLine.Info(TargetDataLine.class, format);
         try {
-            if (!AudioSystem.isLineSupported(info)) {
+            if (device == null && !AudioSystem.isLineSupported(info)) {
                 throw new LineUnavailableException(
                         "No microphone supports 16 kHz mono recording on this system.");
             }
-            TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+            TargetDataLine line = (TargetDataLine) (device == null
+                    ? AudioSystem.getLine(info)
+                    : AudioSystem.getMixer(device).getLine(info));
             line.open(format);
             line.start();
             return new MicrophoneStream(line);
@@ -93,9 +97,15 @@ public class StreamingTranscriber {
     public static final class MicrophoneStream extends InputStream {
         private final TargetDataLine line;
         private volatile boolean closed;
+        private volatile int level;
 
         MicrophoneStream(TargetDataLine line) {
             this.line = line;
+        }
+
+        /** Loudness of the latest chunk, 0 to 100. */
+        public int level() {
+            return level;
         }
 
         @Override
@@ -111,7 +121,9 @@ public class StreamingTranscriber {
                 return -1;
             }
             try {
-                return line.read(buffer, offset, length);
+                int read = line.read(buffer, offset, length);
+                level = Microphones.level(buffer, offset, read);
+                return read;
             } catch (IllegalStateException e) {
                 // The line was closed from the stop handler while this read blocked.
                 return -1;

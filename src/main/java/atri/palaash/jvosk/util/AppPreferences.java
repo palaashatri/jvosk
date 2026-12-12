@@ -16,6 +16,7 @@ public class AppPreferences {
     private static final String LAST_SAVE_DIR = "lastSaveDir";
     private static final String LAST_OPEN_DIR = "lastOpenDir";
     private static final String DARK_MODE = "darkMode";
+    private static final String THEME = "theme";
     private static final String SHOW_TIMESTAMPS = "showTimestamps";
     private static final String RECENT_FILES = "recentFiles";
     private static final String SELECTED_MODEL = "selectedModel";
@@ -39,12 +40,24 @@ public class AppPreferences {
         prefs.put(LAST_OPEN_DIR, path);
     }
     
-    public static boolean isDarkMode() {
-        return prefs.getBoolean(DARK_MODE, false);
+    /** Falls back to the older dark-mode switch if the user had set it. */
+    public static ThemeSupport.Mode getTheme() {
+        String stored = prefs.get(THEME, null);
+        if (stored != null) {
+            try {
+                return ThemeSupport.Mode.valueOf(stored);
+            } catch (IllegalArgumentException e) {
+                return ThemeSupport.Mode.SYSTEM;
+            }
+        }
+        if (prefs.get(DARK_MODE, null) == null) {
+            return ThemeSupport.Mode.SYSTEM;
+        }
+        return prefs.getBoolean(DARK_MODE, false) ? ThemeSupport.Mode.DARK : ThemeSupport.Mode.LIGHT;
     }
-    
-    public static void setDarkMode(boolean darkMode) {
-        prefs.putBoolean(DARK_MODE, darkMode);
+
+    public static void setTheme(ThemeSupport.Mode mode) {
+        prefs.put(THEME, mode.name());
     }
     
     public static boolean isShowTimestamps() {
@@ -101,7 +114,7 @@ public class AppPreferences {
     }
     
     public static int getFontSize() {
-        return prefs.getInt(FONT_SIZE, 12);
+        return prefs.getInt(FONT_SIZE, 14);
     }
     
     public static void setFontSize(int size) {
