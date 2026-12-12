@@ -30,12 +30,14 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          TYPE="$(git cat-file -t "$TAG")"
+          # actions/checkout materialises the tag as a plain commit ref, so
+          # `git cat-file -t` always says "commit". Ask the API for the real ref.
+          TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type')"
           if [ "$TYPE" != "tag" ]; then
             echo "Release tags must be annotated (git tag -s vX.Y.Z), not lightweight."
             exit 1
           fi
-          TAG_SHA="$(git rev-parse "$TAG")"
+          TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')"
           VERIFIED="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.verification.verified')"
           REASON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.verification.reason')"
           if [ "$VERIFIED" != "true" ]; then
