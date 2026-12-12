@@ -29,6 +29,8 @@ python scripts/package-release.py --jar target/jvosk-0.1.0-SNAPSHOT.jar --versio
 git tag -s v1.0.0 -m "jvosk 1.0.0" && git push origin v1.0.0   # signed tag; release workflow publishes jars + jpackage assets
 ```
 
+Release versions must start with 1 or higher: macOS `jpackage` rejects a first number of 0. CI builds the installers on every PR (artifact `jvosk-installers-<os>`, unsigned) so packaging problems show up before a tag. A release has one jar, one app-image zip and one native installer (`.deb`, `.dmg`, `.msi`) per OS; `macos-latest` is Apple Silicon only.
+
 Models are stored in `~/.jvosk/models/<model-name>/`.
 
 ## Layout (`src/main/java/atri/palaash/jvosk/`)
