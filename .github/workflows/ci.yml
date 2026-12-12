@@ -47,6 +47,29 @@ jobs:
       - name: Run tests and package
         run: mvn -B -ntp -Pintegration-tests verify
 
+      - name: Linux packaging tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fakeroot
+
+      # Same packaging step the release workflow runs, so a broken installer is found
+      # in a pull request rather than after a tag. The version only has to look like a
+      # release: macOS jpackage rejects a first number of 0.
+      - name: Build installers (release packaging check)
+        shell: bash
+        run: python scripts/package-release.py --jar target/jvosk-0.1.0-SNAPSHOT.jar --version 1.0.0 --dest dist --require-native
+
+      - name: Upload unsigned installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvosk-installers-${{ matrix.os }}
+          path: |
+            dist/*.deb
+            dist/*.dmg
+            dist/*.msi
+            dist/*.zip
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Upload platform-specific application jar
         uses: actions/upload-artifact@v4
         with:

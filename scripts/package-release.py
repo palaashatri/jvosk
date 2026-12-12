@@ -45,6 +45,9 @@ def main() -> int:
     parser.add_argument("--main-class", default="atri.palaash.jvosk.App")
     parser.add_argument("--icon", type=Path, default=None,
                         help="Installer icon (defaults to assets/brand per platform)")
+    parser.add_argument("--require-native", action="store_true",
+                        help="Fail if the native installer (deb, dmg or msi) cannot be built "
+                             "instead of publishing only the app-image zip")
     args = parser.parse_args()
 
     jar = args.jar.resolve()
@@ -98,6 +101,8 @@ def main() -> int:
         run(common + ["--type", native_type])
         print(f"Wrote native installer type {native_type} under {dest}")
     except subprocess.CalledProcessError as error:
+        if args.require_native:
+            raise SystemExit(f"Native installer ({native_type}) failed: {error}")
         print(f"Native installer ({native_type}) skipped: {error}", file=sys.stderr)
 
     return 0

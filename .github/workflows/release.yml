@@ -85,14 +85,18 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           JAR="$(ls target/jvosk-*.jar | head -n 1)"
-          python scripts/package-release.py --jar "$JAR" --version "$VERSION" --dest dist
+          python scripts/package-release.py --jar "$JAR" --version "$VERSION" --dest dist --require-native
+          # Each OS builds a different shaded jar (its own FFmpeg binary). Give them
+          # distinct names, because one GitHub release cannot hold three jvosk-*.jar files.
+          PLATFORM="$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')"
+          cp "$JAR" "dist/jvosk-${VERSION}-${PLATFORM}.jar"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: jvosk-${{ matrix.os }}
           path: |
-            target/jvosk-*.jar
+            dist/*.jar
             dist/*.deb
             dist/*.rpm
             dist/*.dmg
